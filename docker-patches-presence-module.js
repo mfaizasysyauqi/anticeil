@@ -6436,8 +6436,10 @@ async function setupCommunityApi(app) {
         const { id } = req.params || {};
         const list = await kvGet('community_activities_catalog', []);
         const item = (Array.isArray(list) ? list : []).find(a => a.id === id);
-        if (!item) return reply.status(404).send({ error: 'Activity app not found' });
         const count = await countAppColoniesFromKv(id);
+        if (!item) {
+            return reply.send({ id, colonyCount: count, serverCount: `${count} Colony` });
+        }
         return reply.send({ ...item, colonyCount: count, serverCount: `${count} Colony` });
     };
     const createActivityCatalogHandler = async (req, reply) => {
