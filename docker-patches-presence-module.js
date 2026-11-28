@@ -6415,6 +6415,105 @@ async function setupCommunityApi(app) {
         return reply.send({ success: true, id });
     };
 
+    // --- ACTIVITIES CATALOG HANDLERS (with live colonyCount & locked developer/counts) ---
+    const countAppColoniesFromKv = async (appId) => {
+        const colonies = await kvGet('community_colonies', []);
+        if (!Array.isArray(colonies)) return 0;
+        return colonies.filter(c => Array.isArray(c && c.installedApps) && c.installedApps.some(ia => ia && ia.id === appId)).length;
+    };
+    const getActivitiesCatalogHandler = async (req, reply) => {
+        const list = await kvGet('community_activities_catalog', []);
+        const colonies = await kvGet('community_colonies', []);
+        const enriched = (Array.isArray(list) ? list : []).map(item => {
+            const count = Array.isArray(colonies)
+                ? colonies.filter(c => Array.isArray(c && c.installedApps) && c.installedApps.some(ia => ia && ia.id === item.id)).length
+                : 0;
+            return { ...item, colonyCount: count, serverCount: `${count} Colony` };
+        });
+        return reply.send(enriched);
+    };
+    const getActivityCatalogByIdHandler = async (req, reply) => {
+        const { id } = req.params || {};
+        const list = await kvGet('community_activities_catalog', []);
+        const item = (Array.isArray(list) ? list : []).find(a => a.id === id);
+        if (!item) return reply.status(404).send({ error: 'Activity app not found' });
+        const count = await countAppColoniesFromKv(id);
+        return reply.send({ ...item, colonyCount: count, serverCount: `${count} Colony` });
+    };
+    const createActivityCatalogHandler = async (req, reply) => {
+        const body = req.body || {};
+        const { serverCount: _sc, colonyCount: _cc, ...cleanBody } = body;
+        const user = req.user || {};
+        const creatorName = (user.firstName || user.lastName)
+            ? `${user.firstName || ''} ${user.lastName || ''}`.trim()
+            : (user.username || user.email || cleanBody.developer || 'Pengembang Anticeil');
+        const newApp = {
+            ...cleanBody,
+            id: cleanBody.id || `app_${Date.now()}`,
+            developer: creatorName,
+            creatorId: getReqUserId(req) || cleanBody.creatorId,
+            creatorEmail: user.email || cleanBody.creatorEmail,
+            createdAt: new Date().toISOString(),
+        };
+        const list = await kvGet('community_activities_catalog', []);
+        const updated = [newApp, ...(Array.isArray(list) ? list : []).filter(a => a.id !== newApp.id)];
+        await kvSet('community_activities_catalog', updated);
+        const count = await countAppColoniesFromKv(newApp.id);
+        return reply.send({ ...newApp, colonyCount: count, serverCount: `${count} Colony` });
+    };
+    const updateActivityCatalogHandler = async (req, reply) => {
+        const { id } = req.params || {};
+        const body = req.body || {};
+        const email = String(body.userEmail || req.headers['x-user-email'] || (req.user && req.user.email) || '').toLowerCase().trim();
+        const list = await kvGet('community_activities_catalog', []);
+        const arr = Array.isArray(list) ? list : [];
+        const index = arr.findIndex(a => a.id === id);
+        const existing = index !== -1 ? arr[index] : null;
+        const isCreator = existing && ((existing.creatorEmail && existing.creatorEmail.toLowerCase().trim() === email && email !== '') || existing.isCustom);
+        if (email !== 'anticeil.official@gmail.com' && !isCreator) {
+            return reply.status(403).send({ error: 'Akses ditolak: Hanya pemilik aplikasi atau akun resmi yang diizinkan mengedit metadata aplikasi.' });
+        }
+        const { userEmail: _ue, developer: _dev, serverCount: _sc, colonyCount: _cc, ...cleanBody } = body;
+        const count = await countAppColoniesFromKv(id);
+        if (index === -1) {
+            const newApp = { ...cleanBody, id, developer: (existing && existing.developer) || 'Pengembang Anticeil' };
+            await kvSet('community_activities_catalog', [newApp, ...arr]);
+            return reply.send({ ...newApp, colonyCount: count, serverCount: `${count} Colony` });
+        }
+        const updatedApp = { ...arr[index], ...cleanBody, id };
+        arr[index] = updatedApp;
+        await kvSet('community_activities_catalog', arr);
+        return reply.send({ ...updatedApp, colonyCount: count, serverCount: `${count} Colony` });
+    };
+    const deleteActivityCatalogHandler = async (req, reply) => {
+        const { id } = req.params || {};
+        const list = await kvGet('community_activities_catalog', []);
+        await kvSet('community_activities_catalog', (Array.isArray(list) ? list : []).filter(a => a.id !== id));
+        return reply.send({ success: true, id });
+    };
+
+    // --- COLONY SSO AUTO-JOIN HANDLER ---
+    const ssoAutoJoinHandler = async (req, reply) => {
+        const { email } = req.body || {};
+        if (!email || !String(email).includes('@')) {
+            return reply.send({ success: false, joinedColonies: [] });
+        }
+        const domain = String(email).split('@')[1]?.toLowerCase().trim();
+        if (!domain) return reply.send({ success: false, joinedColonies: [] });
+        const colonies = await kvGet('community_colonies', []);
+        const joinedColonies = [];
+        for (const colony of (Array.isArray(colonies) ? colonies : [])) {
+            const ssoActive = colony.ssoEnabled !== false;
+            const allowedDomains = Array.isArray(colony.allowedEmailDomains)
+                ? colony.allowedEmailDomains.map(d => String(d).toLowerCase().trim().replace(/^@/, ''))
+                : [];
+            if (ssoActive && allowedDomains.includes(domain)) {
+                joinedColonies.push(colony);
+            }
+        }
+        return reply.send({ success: true, joinedColonies });
+    };
+
     // --- AI COMMAND CENTER SESSIONS HANDLERS ---
     const getAiSessionsHandler = async (req, reply) => {
         const userId = req.principal?.id || (req.user && req.user.id) || 'me';
@@ -7032,6 +7131,22 @@ async function setupCommunityApi(app) {
         app.patch(`${dp}/v1/ai-command-center/sessions/:id/pin`, pinAiSessionHandler);
         app.delete(`${dp}/v1/ai-command-center/sessions/:id`, deleteAiSessionHandler);
         app.delete(`${dp}/v1/ai-command-center/sessions/:id/messages`, deleteAiSessionMessagesHandler);
+
+        app.get(`${dp}/v1/atlas-agent/sessions`, getAiSessionsHandler);
+        app.post(`${dp}/v1/atlas-agent/sessions`, createAiSessionHandler);
+        app.patch(`${dp}/v1/atlas-agent/sessions/:id`, updateAiSessionHandler);
+        app.put(`${dp}/v1/atlas-agent/sessions/:id/messages`, updateAiSessionMessagesHandler);
+        app.patch(`${dp}/v1/atlas-agent/sessions/:id/pin`, pinAiSessionHandler);
+        app.delete(`${dp}/v1/atlas-agent/sessions/:id`, deleteAiSessionHandler);
+        app.delete(`${dp}/v1/atlas-agent/sessions/:id/messages`, deleteAiSessionMessagesHandler);
+
+        app.post(`${dp}/v1/colony/sso/auto-join`, ssoAutoJoinHandler);
+
+        app.get(`${dp}/v1/community/activities/catalog`, getActivitiesCatalogHandler);
+        app.get(`${dp}/v1/community/activities/catalog/:id`, getActivityCatalogByIdHandler);
+        app.post(`${dp}/v1/community/activities/catalog`, createActivityCatalogHandler);
+        app.put(`${dp}/v1/community/activities/catalog/:id`, updateActivityCatalogHandler);
+        app.delete(`${dp}/v1/community/activities/catalog/:id`, deleteActivityCatalogHandler);
 
         app.get(`${dp}/v1/community/quests`, getQuestsHandler);
         app.post(`${dp}/v1/community/quests`, createQuestHandler);
