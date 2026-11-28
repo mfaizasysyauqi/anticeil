@@ -7113,6 +7113,80 @@ async function setupCommunityApi(app) {
         app.get(`${prefix}/quests/claimed`, getClaimedQuestsHandler);
     }
 
+    // --- USER SESSIONS & 2FA HANDLERS ---
+    const getUserSessionsHandler = async (req, reply) => {
+        const userId = req.principal?.id || (req.user && req.user.id) || 'me';
+        const sessions = await kvGet(`user_sessions_${userId}`, [
+            {
+                id: 'sess_current',
+                deviceName: 'Web Browser (Current)',
+                deviceType: 'desktop',
+                platform: 'web',
+                browser: (req.headers && req.headers['user-agent']) ? String(req.headers['user-agent']).slice(0, 40) : 'Browser',
+                os: 'Active Session',
+                ipAddress: req.ip || '127.0.0.1',
+                location: 'Indonesia',
+                lastActive: 'Aktif Sekarang',
+                isCurrent: true,
+                createdAt: new Date().toISOString(),
+            },
+        ]);
+        return reply.send(sessions);
+    };
+    const deleteUserSessionHandler = async (req, reply) => {
+        const userId = req.principal?.id || (req.user && req.user.id) || 'me';
+        const { id } = req.params || {};
+        const key = `user_sessions_${userId}`;
+        const current = await kvGet(key, []);
+        await kvSet(key, current.filter(s => s.id !== id));
+        return reply.send({ success: true });
+    };
+    const revokeOtherSessionsHandler = async (req, reply) => {
+        const userId = req.principal?.id || (req.user && req.user.id) || 'me';
+        const key = `user_sessions_${userId}`;
+        const current = await kvGet(key, []);
+        await kvSet(key, current.filter(s => s.isCurrent));
+        return reply.send({ success: true });
+    };
+    const getTwoFactorStatusHandler = async (req, reply) => {
+        const userId = req.principal?.id || (req.user && req.user.id) || 'me';
+        const status = await kvGet(`user_2fa_status_${userId}`, {
+            isEnabled: false,
+            enabledAt: null,
+            hasBackupCodes: false,
+            backupCodesRemaining: 0,
+        });
+        return reply.send(status);
+    };
+    const enableTwoFactorHandler = async (req, reply) => {
+        const userId = req.principal?.id || (req.user && req.user.id) || 'me';
+        const state = {
+            isEnabled: true,
+            enabledAt: new Date().toISOString(),
+            hasBackupCodes: true,
+            backupCodesRemaining: 10,
+        };
+        await kvSet(`user_2fa_status_${userId}`, state);
+        return reply.send({ success: true, ...state });
+    };
+    const disableTwoFactorHandler = async (req, reply) => {
+        const userId = req.principal?.id || (req.user && req.user.id) || 'me';
+        const state = {
+            isEnabled: false,
+            enabledAt: null,
+            hasBackupCodes: false,
+            backupCodesRemaining: 0,
+        };
+        await kvSet(`user_2fa_status_${userId}`, state);
+        return reply.send({ success: true, ...state });
+    };
+    const regenerateBackupCodesHandler = async (_req, reply) => {
+        const backupCodes = Array.from({ length: 10 }, () =>
+            Math.random().toString(36).slice(2, 6).toUpperCase() + '-' + Math.random().toString(36).slice(2, 6).toUpperCase()
+        );
+        return reply.send({ success: true, backupCodes });
+    };
+
     // Direct Global Route Aliases for AI Command Center, Colony Categories, and Apps
     const directPrefixes = ['', '/api'];
     for (const dp of directPrefixes) {
@@ -7158,6 +7232,14 @@ async function setupCommunityApi(app) {
         app.post(`${dp}/v1/community/quests/progress`, progressQuestHandler);
         app.post(`${dp}/v1/community/quests/claim`, claimQuestHandler);
         app.get(`${dp}/v1/community/quests/claimed`, getClaimedQuestsHandler);
+
+        app.get(`${dp}/v1/users/me/sessions`, getUserSessionsHandler);
+        app.delete(`${dp}/v1/users/me/sessions/:id`, deleteUserSessionHandler);
+        app.post(`${dp}/v1/users/me/sessions/revoke-others`, revokeOtherSessionsHandler);
+        app.get(`${dp}/v1/users/me/2fa/status`, getTwoFactorStatusHandler);
+        app.post(`${dp}/v1/users/me/2fa/enable`, enableTwoFactorHandler);
+        app.post(`${dp}/v1/users/me/2fa/disable`, disableTwoFactorHandler);
+        app.post(`${dp}/v1/users/me/2fa/backup-codes/regenerate`, regenerateBackupCodesHandler);
     }
 
     // --- USER PROFILE (Discord-style Edit Profile Customization) ---
