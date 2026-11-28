@@ -392,10 +392,20 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
   });
 
   // ── Activities & Applications Catalog (Fullstack Database) ──
+  const countAppColonies = (colonies: any[], appId: string): number => {
+    if (!Array.isArray(colonies)) return 0;
+    return colonies.filter(
+      (c) => Array.isArray(c?.installedApps) && c.installedApps.some((ia: any) => ia?.id === appId)
+    ).length;
+  };
+
   app.get('/community/activities/catalog', {
     config: { security: securityAccess.public() },
   }, async () => {
-    const list = await communityService.get<any[]>('community_activities_catalog', []);
+    const [list, colonies] = await Promise.all([
+      communityService.get<any[]>('community_activities_catalog', []),
+      communityService.get<any[]>('community_colonies', []),
+    ]);
     if (!list || list.length === 0) {
       const defaultCatalog = [
         {
@@ -565,36 +575,58 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
         },
       ];
       await communityService.set('community_activities_catalog', defaultCatalog);
-      return defaultCatalog;
+      return defaultCatalog.map((item: any) => {
+        const colonyCount = countAppColonies(colonies, item.id);
+        return { ...item, colonyCount, serverCount: `${colonyCount} Colony` };
+      });
     }
-    return list;
+    return list.map((item: any) => {
+      const colonyCount = countAppColonies(colonies, item.id);
+      return { ...item, colonyCount, serverCount: `${colonyCount} Colony` };
+    });
   });
 
   app.get('/community/activities/catalog/:id', {
     config: { security: securityAccess.public() },
   }, async (req, reply) => {
     const { id } = req.params as { id: string };
-    const list = await communityService.get<any[]>('community_activities_catalog', []);
+    const [list, colonies] = await Promise.all([
+      communityService.get<any[]>('community_activities_catalog', []),
+      communityService.get<any[]>('community_colonies', []),
+    ]);
     const item = list.find((a: any) => a.id === id);
     if (!item) {
       return reply.status(StatusCodes.NOT_FOUND).send({ error: 'Activity app not found' });
     }
-    return item;
+    const colonyCount = countAppColonies(colonies, item.id);
+    return { ...item, colonyCount, serverCount: `${colonyCount} Colony` };
   });
 
   app.post('/community/activities/catalog', {
     config: { security: securityAccess.public() },
   }, async (req) => {
     const list = await communityService.get<any[]>('community_activities_catalog', []);
-    const body = req.body as any;
+    const body = (req.body as any) || {};
+    const authUser = (req as any).user || {};
+    const creatorId = await extractUserIdFromReq(req);
+    const { serverCount: _sc, colonyCount: _cc, ...cleanBody } = body;
+    const creatorName =
+      authUser.firstName || authUser.lastName
+        ? `${authUser.firstName || ''} ${authUser.lastName || ''}`.trim()
+        : authUser.username || authUser.email || cleanBody.developer || 'Pengembang Anticeil';
     const newApp = {
-      ...body,
-      id: body.id || `app_${Date.now()}`,
+      ...cleanBody,
+      id: cleanBody.id || `app_${Date.now()}`,
+      developer: creatorName,
+      creatorId: creatorId !== 'me' ? creatorId : cleanBody.creatorId,
+      creatorEmail: authUser.email || cleanBody.creatorEmail,
       createdAt: new Date().toISOString(),
     };
     const updated = [newApp, ...list.filter((a) => a.id !== newApp.id)];
     await communityService.set('community_activities_catalog', updated);
-    return newApp;
+    const colonies = await communityService.get<any[]>('community_colonies', []);
+    const colonyCount = countAppColonies(colonies, newApp.id);
+    return { ...newApp, colonyCount, serverCount: `${colonyCount} Colony` };
   });
 
   app.put('/community/activities/catalog/:id', {
@@ -602,26 +634,37 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
   }, async (req, reply) => {
     const body = (req.body as any) || {};
     const email = (body.userEmail || req.headers['x-user-email'] || (req as any).user?.email || '').toString().toLowerCase().trim();
-    if (email !== 'anticeil.official@gmail.com') {
+    const { id } = req.params as { id: string };
+    const [list, colonies] = await Promise.all([
+      communityService.get<any[]>('community_activities_catalog', []),
+      communityService.get<any[]>('community_colonies', []),
+    ]);
+    const index = list.findIndex((a) => a.id === id);
+    const existing = index !== -1 ? list[index] : null;
+    const isCreator =
+      existing &&
+      ((existing.creatorEmail && existing.creatorEmail.toLowerCase().trim() === email && email !== '') ||
+        existing.isCustom);
+
+    if (email !== 'anticeil.official@gmail.com' && !isCreator) {
       return reply.status(StatusCodes.FORBIDDEN).send({
-        error: 'Akses ditolak: Hanya akun resmi anticeil.official@gmail.com yang diizinkan mengedit metadata katalog aplikasi.',
+        error: 'Akses ditolak: Hanya pemilik aplikasi atau akun resmi yang diizinkan mengedit metadata aplikasi.',
       });
     }
 
-    const { id } = req.params as { id: string };
-    const list = await communityService.get<any[]>('community_activities_catalog', []);
-    const { userEmail: _, ...cleanBody } = body;
-    const index = list.findIndex((a) => a.id === id);
+    // Lock developer & colony counts so they cannot be spoofed via edit form
+    const { userEmail: _, developer: _dev, serverCount: _sc, colonyCount: _cc, ...cleanBody } = body;
+    const colonyCount = countAppColonies(colonies, id);
     if (index === -1) {
-      const newApp = { ...cleanBody, id };
+      const newApp = { ...cleanBody, id, developer: existing?.developer || 'Pengembang Anticeil' };
       const updated = [newApp, ...list];
       await communityService.set('community_activities_catalog', updated);
-      return newApp;
+      return { ...newApp, colonyCount, serverCount: `${colonyCount} Colony` };
     }
     const updatedApp = { ...list[index], ...cleanBody, id };
     list[index] = updatedApp;
     await communityService.set('community_activities_catalog', list);
-    return updatedApp;
+    return { ...updatedApp, colonyCount, serverCount: `${colonyCount} Colony` };
   });
 
   app.delete('/community/activities/catalog/:id', {
