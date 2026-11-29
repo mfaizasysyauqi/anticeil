@@ -346,49 +346,161 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
     return { success: true };
   });
 
+  // ── User Connections (Per-User Fullstack DB CRUD + Real Verification) ──
+  const isValidUserId = (id: string | null | undefined): id is string =>
+    Boolean(id && id !== 'me' && id !== 'undefined' && id !== 'null');
+
   app.get('/community/connections', {
     config: { security: securityAccess.public() },
-  }, async () => {
-    return communityService.get('community_connections', [
-      {
-        id: 'conn-spotify',
-        platformId: 'spotify',
-        accountName: 'ESTEFANO',
-        platformName: 'Spotify',
-        icon: '🟢',
-        displayOnProfile: true,
-        displayStatus: true,
-      },
-    ]);
+  }, async (req) => {
+    const userId = await extractUserIdFromReq(req);
+    if (!isValidUserId(userId)) return [];
+    return communityService.get<any[]>(`community_connections_${userId}`, []);
   });
 
   app.post('/community/connections', {
     config: { security: securityAccess.public() },
-  }, async (req) => {
-    const list = await communityService.get<any[]>('community_connections', []);
-    const newConn = { ...(req.body as any), id: `conn_${Date.now()}` };
-    const updated = [newConn, ...list];
-    await communityService.set('community_connections', updated);
+  }, async (req, reply) => {
+    const userId = await extractUserIdFromReq(req);
+    if (!isValidUserId(userId)) {
+      return reply.code(401).send({ message: 'Silakan masuk terlebih dahulu.' });
+    }
+
+    const body = (req.body as any) || {};
+    const platformId = String(body.platformId || '').trim().toLowerCase();
+    const rawHandle = String(body.accountName || '').trim().replace(/^@/, '');
+    if (!platformId || !rawHandle) {
+      return reply.code(400).send({ message: 'Platform dan username wajib diisi.' });
+    }
+
+    let verifiedConn: Record<string, any> | null = null;
+
+    if (platformId === 'github') {
+      const ghRes = await fetch(`https://api.github.com/users/${encodeURIComponent(rawHandle)}`, {
+        headers: { 'User-Agent': 'Anticeil-App', Accept: 'application/vnd.github+json' },
+      });
+      if (!ghRes.ok) {
+        return reply.code(400).send({ message: `Akun GitHub "@${rawHandle}" tidak ditemukan.` });
+      }
+      const gh: any = await ghRes.json();
+      verifiedConn = {
+        platformId: 'github',
+        platformName: 'GitHub',
+        icon: '🐙',
+        accountName: gh.login || rawHandle,
+        displayName: gh.name || gh.login || rawHandle,
+        profileUrl: gh.html_url || `https://github.com/${gh.login || rawHandle}`,
+        avatarUrl: gh.avatar_url || null,
+        bio: gh.bio || null,
+        publicRepos: typeof gh.public_repos === 'number' ? gh.public_repos : undefined,
+      };
+    } else if (platformId === 'bluesky') {
+      const actor = rawHandle.includes('.') ? rawHandle : `${rawHandle}.bsky.social`;
+      const bskyRes = await fetch(
+        `https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(actor)}`,
+      );
+      if (!bskyRes.ok) {
+        return reply.code(400).send({ message: `Akun Bluesky "${actor}" tidak ditemukan.` });
+      }
+      const bsky: any = await bskyRes.json();
+      verifiedConn = {
+        platformId: 'bluesky',
+        platformName: 'Bluesky',
+        icon: '🦋',
+        accountName: bsky.handle || actor,
+        displayName: bsky.displayName || bsky.handle || actor,
+        profileUrl: `https://bsky.app/profile/${bsky.handle || actor}`,
+        avatarUrl: bsky.avatar || null,
+        bio: bsky.description || null,
+      };
+    } else {
+      return reply.code(400).send({
+        message: 'Hanya platform terverifikasi (GitHub & Bluesky) yang didukung saat ini.',
+      });
+    }
+
+    const key = `community_connections_${userId}`;
+    const list = await communityService.get<any[]>(key, []);
+    const newConn: Record<string, any> = {
+      id: `conn_${platformId}_${Date.now()}`,
+      ...verifiedConn,
+      displayOnProfile: body.displayOnProfile !== false,
+      displayStatus: body.displayStatus !== false,
+      verified: true,
+      connectedAt: new Date().toISOString(),
+    };
+
+    const filtered = list.filter(
+      (c) =>
+        !(
+          c.platformId === platformId &&
+          String(c.accountName || '').toLowerCase() === String(newConn.accountName).toLowerCase()
+        ),
+    );
+    const updated = [newConn, ...filtered];
+    await communityService.set(key, updated);
     return newConn;
   });
 
   app.put('/community/connections/:id', {
     config: { security: securityAccess.public() },
-  }, async (req) => {
+  }, async (req, reply) => {
+    const userId = await extractUserIdFromReq(req);
+    if (!isValidUserId(userId)) {
+      return reply.code(401).send({ message: 'Silakan masuk terlebih dahulu.' });
+    }
     const { id } = req.params as { id: string };
-    const list = await communityService.get<any[]>('community_connections', []);
-    const updated = list.map((c) => (c.id === id ? { ...c, ...(req.body as any) } : c));
-    await communityService.set('community_connections', updated);
-    return { success: true };
+    const key = `community_connections_${userId}`;
+    const list = await communityService.get<any[]>(key, []);
+    const body = (req.body as any) || {};
+    const updated = list.map((c) => (c.id === id ? { ...c, ...body } : c));
+    await communityService.set(key, updated);
+    return { success: true, connection: updated.find((c) => c.id === id) || null };
   });
 
   app.delete('/community/connections/:id', {
     config: { security: securityAccess.public() },
-  }, async (req) => {
+  }, async (req, reply) => {
+    const userId = await extractUserIdFromReq(req);
+    if (!isValidUserId(userId)) {
+      return reply.code(401).send({ message: 'Silakan masuk terlebih dahulu.' });
+    }
     const { id } = req.params as { id: string };
-    const list = await communityService.get<any[]>('community_connections', []);
-    await communityService.set('community_connections', list.filter((c) => c.id !== id));
+    const key = `community_connections_${userId}`;
+    const list = await communityService.get<any[]>(key, []);
+    await communityService.set(key, list.filter((c) => c.id !== id));
     return { success: true };
+  });
+
+  // ── User Live Activity Presence (from opened Applications / Connected Services) ──
+  app.get('/community/activity', {
+    config: { security: securityAccess.public() },
+  }, async (req) => {
+    const userId = await extractUserIdFromReq(req);
+    if (!isValidUserId(userId)) return null;
+    return communityService.get<any | null>(`community_user_activity_${userId}`, null);
+  });
+
+  app.put('/community/activity', {
+    config: { security: securityAccess.public() },
+  }, async (req, reply) => {
+    const userId = await extractUserIdFromReq(req);
+    if (!isValidUserId(userId)) {
+      return reply.code(401).send({ message: 'Silakan masuk terlebih dahulu.' });
+    }
+    const body = (req.body as any) || null;
+    const activity = body && body.title
+      ? {
+          appId: body.appId || null,
+          title: String(body.title),
+          subtitle: String(body.subtitle || ''),
+          icon: String(body.icon || '🚀'),
+          type: String(body.type || 'app'),
+          startedAt: new Date().toISOString(),
+        }
+      : null;
+    await communityService.set(`community_user_activity_${userId}`, activity);
+    return { success: true, activity };
   });
 
   // ── Activities & Applications Catalog (Fullstack Database) ──
@@ -932,7 +1044,47 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
     if (!userId || userId === 'me' || userId === 'undefined' || userId === 'null') {
       return [];
     }
-    return communityService.get<any[]>(`community_friends_${userId}`, []);
+    const friends = await communityService.get<any[]>(`community_friends_${userId}`, []);
+    if (!Array.isArray(friends) || friends.length === 0) return [];
+
+    return Promise.all(
+      friends.map(async (f) => {
+        if (!f?.id) return f;
+        const [widgets, liveActivity, conns] = await Promise.all([
+          communityService.get<any>(`community_user_widgets_${f.id}`, null),
+          communityService.get<any>(`community_user_activity_${f.id}`, null),
+          communityService.get<any[]>(`community_connections_${f.id}`, []),
+        ]);
+        const showActivity = widgets?.showActivity !== false;
+        const publicConnections = Array.isArray(conns)
+          ? conns.filter((c) => c.displayOnProfile !== false)
+          : [];
+        const statusConn = Array.isArray(conns)
+          ? conns.find((c) => c.displayStatus !== false && c.verified)
+          : null;
+
+        let resolvedActivity: any = null;
+        if (showActivity) {
+          if (liveActivity && liveActivity.title) {
+            resolvedActivity = liveActivity;
+          } else if (statusConn) {
+            resolvedActivity = {
+              title: statusConn.platformName,
+              subtitle: `@${statusConn.accountName}`,
+              icon: statusConn.icon,
+              type: 'connection',
+              profileUrl: statusConn.profileUrl || null,
+            };
+          }
+        }
+
+        return {
+          ...f,
+          activity: resolvedActivity,
+          connections: publicConnections,
+        };
+      }),
+    );
   });
 
   app.get('/community/friends/requests', {
