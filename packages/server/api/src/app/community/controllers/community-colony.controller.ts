@@ -5,6 +5,22 @@ import { communityService } from '../community.service';
 
 export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
   // ── Colony Management & Discovery Endpoints ──
+  app.post('/colony/colonies/reset-all', {
+    config: { security: securityAccess.public() },
+  }, async (req, reply) => {
+    const authHeader = req.headers['authorization'];
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return reply.status(401).send({ error: 'Unauthorized' });
+    }
+    try {
+      await authenticateOrThrow(req.log, authHeader);
+    } catch {
+      return reply.status(401).send({ error: 'Unauthorized' });
+    }
+    const result = await communityService.clearColonies();
+    return { success: true, ...result };
+  });
+
   app.get('/colony/colonies', {
     config: { security: securityAccess.public() },
   }, async (req) => {

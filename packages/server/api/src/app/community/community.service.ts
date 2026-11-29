@@ -92,4 +92,39 @@ export const communityService = {
 
     return res;
   },
+
+  clearColonies: async (): Promise<{ memoryKeysRemoved: number; dbRowsRemoved: number }> => {
+    const prefixes = [
+      'community_colonies',
+      'community_colony_',
+      'colony_channels_',
+      'colony_invites_',
+      'colony_bans_',
+      'colony_roles_',
+      'colony_audit_',
+      'colony_onboarding_',
+      'colony_webhooks_',
+    ];
+
+    let memoryKeysRemoved = 0;
+    for (const key of Array.from(inMemoryStore.keys())) {
+      if (prefixes.some((p) => key.startsWith(p))) {
+        inMemoryStore.delete(key);
+        memoryKeysRemoved += 1;
+      }
+    }
+    persistBackup();
+
+    let dbRowsRemoved = 0;
+    try {
+      dbRowsRemoved = await storeEntryService.deleteByPrefixes({
+        projectId: COMMUNITY_PROJECT_ID,
+        prefixes: prefixes.map((p) => `comm_${p}`),
+      });
+    } catch {
+      // Ignore DB error if offline
+    }
+
+    return { memoryKeysRemoved, dbRowsRemoved };
+  },
 };
