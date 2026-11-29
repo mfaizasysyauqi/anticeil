@@ -159,14 +159,39 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
     const colonyId = body.id || `hub_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const creatorMember = {
       id: creatorUserId,
+      userId: creatorUserId,
       name: user.firstName ? `${user.firstName} ${user.lastName || ''}`.trim() : (body.ownerName || user.name || 'Admin'),
       username: user.email?.split('@')[0] || body.ownerUsername || user.username || 'admin',
+      email: (user.email || body.ownerEmail || '').toLowerCase().trim() || undefined,
       avatar: user.avatar || body.ownerAvatar || null,
       role: 'owner',
       status: 'online',
       joinedAt: new Date().toISOString(),
     };
     await communityService.set(`community_colony_members_${colonyId}`, [creatorMember]);
+
+    // Seed 1 text channel (general) and 1 voice channel (General) for the new colony
+    const existingChannels = await communityService.get<any[]>(`colony_channels_${colonyId}`, []);
+    if (existingChannels.length === 0) {
+      await communityService.set(`colony_channels_${colonyId}`, [
+        {
+          id: `ch_general_${colonyId}`,
+          colonyId,
+          name: 'general',
+          description: `Saluran obrolan umum untuk colony ${body.name || 'baru'}`,
+          type: 'text',
+          category: 'CHANNELS',
+        },
+        {
+          id: `ch_voice_general_${colonyId}`,
+          colonyId,
+          name: 'General',
+          description: `Saluran suara & video untuk colony ${body.name || 'baru'}`,
+          type: 'voice',
+          category: 'CHANNELS',
+        },
+      ]);
+    }
 
     const newColony = {
       ...body,
@@ -505,41 +530,76 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
 
   app.post('/colony/colonies/join', {
     config: { security: securityAccess.public() },
-  }, async (req) => {
-    const { colonyId, inviteCode, user: joinUser, userId: bodyUserId } = (req.body as any) || {};
+  }, async (req, reply) => {
+    const { colonyId, inviteCode, user: joinUser, userId: bodyUserId, email: bodyEmail } = (req.body as any) || {};
     const authHeader = req.headers['authorization'];
     let tokenUserId: string | null = null;
+    let tokenEmail: string | null = null;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       try {
         const principal = await authenticateOrThrow(req.log, authHeader);
-        if (principal && principal.id) tokenUserId = principal.id;
+        if (principal && principal.id) {
+          tokenUserId = principal.id;
+          if ((principal as any).email) {
+            tokenEmail = String((principal as any).email).toLowerCase().trim();
+          }
+        }
       } catch {}
     }
 
     const stored = await communityService.get<any[]>('community_colonies', []);
-    const target = stored.find((c) => c.id === colonyId || (inviteCode && (c.inviteCode === inviteCode || c.id === inviteCode)));
-    if (target) {
-      const members = await communityService.get<any[]>(`community_colony_members_${target.id}`, []);
-      const currentReqUser = (req as any).user || joinUser || {};
-      const newMemberId = bodyUserId || currentReqUser.id || tokenUserId || `user_${Date.now()}`;
-      if (!members.some((m) => m.id === newMemberId)) {
-        members.push({
-          id: newMemberId,
-          name: currentReqUser.firstName ? `${currentReqUser.firstName} ${currentReqUser.lastName || ''}`.trim() : (currentReqUser.name || 'Anggota Baru'),
-          username: currentReqUser.username || currentReqUser.email?.split('@')[0] || 'member',
-          avatar: currentReqUser.avatar || null,
-          role: 'member',
-          status: 'online',
-          joinedAt: new Date().toISOString(),
-        });
-        await communityService.set(`community_colony_members_${target.id}`, members);
+    const normalizedCode = typeof inviteCode === 'string' ? inviteCode.trim().toLowerCase() : '';
+    let target = stored.find((c) =>
+      c.id === colonyId ||
+      (normalizedCode && (
+        (c.inviteCode && String(c.inviteCode).toLowerCase() === normalizedCode) ||
+        c.id.toLowerCase() === normalizedCode
+      ))
+    );
+
+    // Also check per-colony generated invite links if not matched directly
+    if (!target && normalizedCode) {
+      for (const c of stored) {
+        const invites = await communityService.get<any[]>(`community_colony_invites_${c.id}`, []);
+        if (invites.some((inv) => inv?.code && String(inv.code).toLowerCase() === normalizedCode)) {
+          target = c;
+          break;
+        }
       }
-      target.membersCount = members.length;
-      target.onlineCount = members.filter((m) => m.status !== 'offline').length || 1;
-      await communityService.set('community_colonies', stored);
-      return { success: true, colony: target };
     }
-    return { success: true, colony: { id: colonyId || inviteCode, name: 'Colony Komunitas', role: 'member', membersCount: 1, onlineCount: 1 } };
+
+    if (!target) {
+      return reply.status(404).send({ error: 'Colony atau kode undangan tidak ditemukan' });
+    }
+
+    const members = await communityService.get<any[]>(`community_colony_members_${target.id}`, []);
+    const currentReqUser = (req as any).user || joinUser || {};
+    const newMemberId = bodyUserId || currentReqUser.id || tokenUserId || `user_${Date.now()}`;
+    const memberEmail = (bodyEmail || currentReqUser.email || tokenEmail || '').toLowerCase().trim() || undefined;
+    const alreadyMember = members.some(
+      (m) =>
+        (newMemberId && (String(m.id) === String(newMemberId) || (m.userId && String(m.userId) === String(newMemberId)))) ||
+        (memberEmail && m.email && m.email.toLowerCase().trim() === memberEmail)
+    );
+    if (!alreadyMember) {
+      members.push({
+        id: newMemberId,
+        userId: tokenUserId || newMemberId,
+        name: currentReqUser.firstName ? `${currentReqUser.firstName} ${currentReqUser.lastName || ''}`.trim() : (currentReqUser.name || 'Anggota Baru'),
+        username: currentReqUser.username || memberEmail?.split('@')[0] || 'member',
+        email: memberEmail,
+        avatar: currentReqUser.avatar || null,
+        role: 'member',
+        status: 'online',
+        joinedAt: new Date().toISOString(),
+      });
+      await communityService.set(`community_colony_members_${target.id}`, members);
+    }
+    target.membersCount = members.length;
+    target.onlineCount = members.filter((m) => m.status !== 'offline').length || 1;
+    await communityService.set('community_colonies', stored);
+    const isOwner = target.ownerId && String(target.ownerId) === String(newMemberId);
+    return { success: true, colony: { ...target, role: isOwner ? 'owner' : 'member' } };
   });
 
   // ── Colony Enterprise Tier Royal & SSO Auto-Join (JIT Provisioning) ───
@@ -630,40 +690,59 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
     const key = `colony_channels_${colonyId}`;
     const channels = await communityService.get<any[]>(key, []);
     if (channels.length === 0) {
-      const defaultChannels = [
-        {
-          id: `ch_general_${colonyId}`,
-          colonyId,
-          name: 'general',
-          description: 'Saluran obrolan umum kawan satu colony',
-          type: 'text',
-          category: 'CHANNELS',
-        },
-        {
-          id: `ch_pengumuman_${colonyId}`,
-          colonyId,
-          name: 'pengumuman',
-          description: 'Informasi dan pengumuman resmi',
-          type: 'text',
-          category: 'CHANNELS',
-        },
-        {
-          id: `ch_voice_general_${colonyId}`,
-          colonyId,
-          name: 'Voice Lounge',
-          description: 'Ruang ngobrol suara santai',
-          type: 'voice',
-          category: 'CHANNELS',
-        },
-        {
-          id: `ch_gaming_${colonyId}`,
-          colonyId,
-          name: 'Gaming & Activities',
-          description: 'Mabar game & nobar YouTube Watch Together',
-          type: 'voice',
-          category: 'CHANNELS',
-        },
-      ];
+      const defaultChannels = colonyId === 'anticeil'
+        ? [
+            {
+              id: `ch_general_${colonyId}`,
+              colonyId,
+              name: 'general',
+              description: 'Saluran obrolan umum kawan satu colony',
+              type: 'text',
+              category: 'CHANNELS',
+            },
+            {
+              id: `ch_pengumuman_${colonyId}`,
+              colonyId,
+              name: 'pengumuman',
+              description: 'Informasi dan pengumuman resmi',
+              type: 'text',
+              category: 'CHANNELS',
+            },
+            {
+              id: `ch_voice_general_${colonyId}`,
+              colonyId,
+              name: 'Voice Lounge',
+              description: 'Ruang ngobrol suara santai',
+              type: 'voice',
+              category: 'CHANNELS',
+            },
+            {
+              id: `ch_gaming_${colonyId}`,
+              colonyId,
+              name: 'Gaming & Activities',
+              description: 'Mabar game & nobar YouTube Watch Together',
+              type: 'voice',
+              category: 'CHANNELS',
+            },
+          ]
+        : [
+            {
+              id: `ch_general_${colonyId}`,
+              colonyId,
+              name: 'general',
+              description: 'Saluran obrolan umum kawan satu colony',
+              type: 'text',
+              category: 'CHANNELS',
+            },
+            {
+              id: `ch_voice_general_${colonyId}`,
+              colonyId,
+              name: 'General',
+              description: 'Saluran suara & video umum',
+              type: 'voice',
+              category: 'CHANNELS',
+            },
+          ];
       await communityService.set(key, defaultChannels);
       return defaultChannels;
     }
