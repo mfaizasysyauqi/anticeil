@@ -372,6 +372,7 @@ async function setupCommunityApi(app) {
                     icon_type VARCHAR(64) DEFAULT 'code',
                     initials VARCHAR(16) DEFAULT 'SV',
                     icon_url TEXT,
+                    server_banner_url TEXT,
                     invite_code VARCHAR(64),
                     color VARCHAR(64) DEFAULT 'bg-indigo-600',
                     tags TEXT DEFAULT '[]',
@@ -2745,6 +2746,7 @@ async function setupCommunityApi(app) {
                         inviteCode: r.invite_code,
                         color: r.color || 'bg-indigo-600',
                         iconUrl: r.icon_url || null,
+                        serverBannerUrl: r.server_banner_url || null,
                         role: r.user_role || (r.owner_id && userId && r.owner_id === userId ? 'owner' : (r.id === 'anticeil' ? 'owner' : 'member')),
                         ownerId: r.owner_id || null,
                         isPublic: r.is_public !== false,
@@ -2820,6 +2822,7 @@ async function setupCommunityApi(app) {
                             inviteCode: r.invite_code,
                             color: r.color || 'bg-indigo-600',
                             iconUrl: r.icon_url || null,
+                            serverBannerUrl: r.server_banner_url || null,
                             ownerId: r.owner_id || null,
                             isPublic: r.is_public !== false,
                             visibility: r.visibility || 'public',
@@ -3177,10 +3180,11 @@ async function setupCommunityApi(app) {
         const ds = await getDb();
         const { id } = req.params;
         const platformId = await resolvePlatformId(req, ds);
-        const { name, description, color, icon, iconUrl, tags, emojis, boostsCount, boostTier, onboarding, safetySettings, serverTag, accessSettings, installedApps } = req.body || {};
+        const { name, description, color, icon, iconUrl, serverBannerUrl, tags, emojis, boostsCount, boostTier, onboarding, safetySettings, serverTag, accessSettings, installedApps } = req.body || {};
 
         if (ds && dbReady) {
             try {
+                await ds.query('ALTER TABLE anticeil_community_hubs ADD COLUMN IF NOT EXISTS server_banner_url TEXT').catch(() => {});
                 await ds.query(
                     `UPDATE anticeil_community_hubs SET
                         name = COALESCE($1, name),
@@ -3188,6 +3192,7 @@ async function setupCommunityApi(app) {
                         color = COALESCE($3, color),
                         icon_type = COALESCE($4, icon_type),
                         icon_url = COALESCE($5, icon_url),
+                        server_banner_url = CASE WHEN $17::boolean THEN $18 ELSE server_banner_url END,
                         tags = CASE WHEN $6::text IS NOT NULL THEN $6 ELSE tags END,
                         emojis = CASE WHEN $7::text IS NOT NULL THEN $7 ELSE emojis END,
                         boosts_count = COALESCE($8, boosts_count),
@@ -3215,7 +3220,9 @@ async function setupCommunityApi(app) {
                         accessSettings !== undefined ? (typeof accessSettings === 'string' ? accessSettings : JSON.stringify(accessSettings)) : null,
                         installedApps !== undefined ? (typeof installedApps === 'string' ? installedApps : JSON.stringify(installedApps)) : null,
                         id,
-                        platformId
+                        platformId,
+                        serverBannerUrl !== undefined,
+                        serverBannerUrl ? serverBannerUrl : null
                     ]
                 );
             } catch (e) {}
@@ -3227,6 +3234,7 @@ async function setupCommunityApi(app) {
             if (description !== undefined) memoryHubs[idx].description = description;
             if (color) memoryHubs[idx].color = color;
             if (iconUrl !== undefined) memoryHubs[idx].iconUrl = iconUrl;
+            if (serverBannerUrl !== undefined) memoryHubs[idx].serverBannerUrl = serverBannerUrl || null;
             if (tags) memoryHubs[idx].tags = tags;
             if (emojis) memoryHubs[idx].emojis = emojis;
             if (typeof boostsCount === 'number') memoryHubs[idx].boostsCount = boostsCount;
@@ -4091,6 +4099,7 @@ async function setupCommunityApi(app) {
                         inviteCode: h.invite_code,
                         color: h.color || 'bg-indigo-600',
                         iconUrl: h.icon_url || null,
+                        serverBannerUrl: h.server_banner_url || null,
                         ownerId: h.owner_id || null,
                         isPublic: h.is_public !== false,
                         visibility: h.visibility || 'public',
