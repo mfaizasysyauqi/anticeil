@@ -52,13 +52,18 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
       await communityService.set('community_colonies', list);
     }
 
+    const resolveColonyCounts = (c: any, members: any[]) => {
+      const membersCount = members.length > 0 ? members.length : (c?.ownerId ? 1 : 0);
+      const onlineCount = members.filter(
+        (m) => m?.status === 'online' || m?.status === 'idle' || m?.status === 'dnd',
+      ).length;
+      return { membersCount, onlineCount };
+    };
+
     const populated = await Promise.all(
       list.map(async (c) => {
         const members = await communityService.get<any[]>(`community_colony_members_${c.id}`, []);
-        const membersCount = members.length > 0 ? members.length : (typeof c.membersCount === 'number' && c.membersCount > 0 ? c.membersCount : 1);
-        const onlineCount = members.length > 0
-          ? members.filter((m) => m.status !== 'offline').length || 1
-          : (typeof c.onlineCount === 'number' && c.onlineCount > 0 ? c.onlineCount : 1);
+        const { membersCount, onlineCount } = resolveColonyCounts(c, members);
 
         // Strict SSO domain matching check (Only for enterprise/royal tier colonies with explicit domains configured)
         const allowedDomains: string[] = Array.isArray(c.allowedEmailDomains)
@@ -105,8 +110,8 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
 
         return {
           ...c,
-          membersCount: members.length > 0 ? members.length : membersCount,
-          onlineCount: members.length > 0 ? members.filter((m) => m.status !== 'offline').length || 1 : onlineCount,
+          membersCount,
+          onlineCount,
           isMember,
           role: isOwner ? 'owner' : (isMember ? 'member' : c.role || 'member'),
         };
@@ -462,78 +467,6 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
       return isExplicitPublic;
     });
 
-    // If no public colonies exist yet in database, seed high quality initial public communities
-    if (publicOnly.length === 0) {
-      const seedColonies = [
-        {
-          id: 'hub_gaming_community',
-          name: 'Anticeil Gaming Lounge',
-          description: 'Tempat kumpul gamer esport, casual, streaming, dan party voice channel.',
-          color: 'bg-emerald-600',
-          initials: 'AGL',
-          inviteCode: 'GAMING01',
-          membersCount: 128,
-          onlineCount: 42,
-          isPublic: true,
-          visibility: 'public',
-          category: 'gaming',
-          tags: ['gaming', 'esports', 'streamer'],
-          accessSettings: { joinMethod: 'discoverable' },
-          verified: true,
-        },
-        {
-          id: 'hub_tech_innovators',
-          name: 'Tech & AI Pioneers',
-          description: 'Komunitas developer, AI engineers, dan tech enthusiasts saling berbagi ide & proyek.',
-          color: 'bg-sky-600',
-          initials: 'TEC',
-          inviteCode: 'TECH01',
-          membersCount: 95,
-          onlineCount: 31,
-          isPublic: true,
-          visibility: 'public',
-          category: 'tech',
-          tags: ['tech', 'ai', 'coding', 'webdev'],
-          accessSettings: { joinMethod: 'discoverable' },
-          verified: true,
-        },
-        {
-          id: 'hub_music_creators',
-          name: 'Music & Lofi Beats',
-          description: 'Ruang kolaborasi produser musik, beatmaker, sesi jamming santai, dan lofi hangout.',
-          color: 'bg-purple-600',
-          initials: 'MUS',
-          inviteCode: 'MUSIC01',
-          membersCount: 74,
-          onlineCount: 19,
-          isPublic: true,
-          visibility: 'public',
-          category: 'music',
-          tags: ['music', 'lofi', 'beats', 'audio'],
-          accessSettings: { joinMethod: 'discoverable' },
-        },
-        {
-          id: 'hub_hangout_social',
-          name: 'Anticeil Hangout Cafe',
-          description: 'Ruang ngobrol santai lintas topik, berbagi cerita, memes, dan berteman baru.',
-          color: 'bg-amber-600',
-          initials: 'HNG',
-          inviteCode: 'HANGOUT',
-          membersCount: 110,
-          onlineCount: 38,
-          isPublic: true,
-          visibility: 'public',
-          category: 'community',
-          tags: ['komunitas', 'hangout', 'santai'],
-          accessSettings: { joinMethod: 'discoverable' },
-        },
-      ];
-
-      stored = [...stored, ...seedColonies];
-      await communityService.set('community_colonies', stored);
-      publicOnly = seedColonies;
-    }
-
     if (cat && cat !== 'all') {
       publicOnly = publicOnly.filter((c) => {
         const matchesCategory = c.category && c.category.toLowerCase() === cat;
@@ -551,14 +484,14 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
       });
     }
 
-    // Populate actual member & online counts
+    // Populate actual member & online counts directly from DB members
     const populated = await Promise.all(
       publicOnly.map(async (c) => {
         const members = await communityService.get<any[]>(`community_colony_members_${c.id}`, []);
-        const membersCount = members.length > 0 ? members.length : (typeof c.membersCount === 'number' && c.membersCount > 0 ? c.membersCount : 1);
-        const onlineCount = members.length > 0
-          ? members.filter((m) => m.status !== 'offline').length || 1
-          : (typeof c.onlineCount === 'number' && c.onlineCount > 0 ? c.onlineCount : 1);
+        const membersCount = members.length > 0 ? members.length : (c?.ownerId ? 1 : 0);
+        const onlineCount = members.filter(
+          (m) => m?.status === 'online' || m?.status === 'idle' || m?.status === 'dnd',
+        ).length;
         return {
           ...c,
           membersCount,
