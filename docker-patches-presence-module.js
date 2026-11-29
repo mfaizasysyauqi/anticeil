@@ -6533,6 +6533,23 @@ async function setupCommunityApi(app) {
         if (!Array.isArray(colonies)) return 0;
         return colonies.filter(c => Array.isArray(c && c.installedApps) && c.installedApps.some(ia => ia && ia.id === appId)).length;
     };
+    const BUILTIN_BANNER_MAP = {
+        'anticeil-flow': '/images/apps/anticeil-flow-banner.svg',
+        'watch-together': '/images/apps/watch-together-banner.svg',
+        'tradingview': '/images/apps/tradingview-banner.svg',
+        'chess': '/images/apps/anticeil-chess-banner.svg',
+        'whiteboard': '/images/apps/jamspace-whiteboard-banner.svg',
+        'screenshare': '/images/apps/share-screen-banner.svg',
+    };
+    const normalizeActivityCatalogItem = (item, count) => {
+        if (!item) return item;
+        const developer = item.developer === 'Anticeil Native' ? 'Anticeil Official' : item.developer;
+        const overrideBanner = BUILTIN_BANNER_MAP[item.id];
+        const bannerImage = (overrideBanner && (!item.bannerImage || String(item.bannerImage).includes('unsplash.com')))
+            ? overrideBanner
+            : item.bannerImage;
+        return { ...item, developer, bannerImage, colonyCount: count, serverCount: `${count} Colony` };
+    };
     const getActivitiesCatalogHandler = async (req, reply) => {
         const list = await kvGet('community_activities_catalog', []);
         const colonies = await kvGet('community_colonies', []);
@@ -6540,7 +6557,7 @@ async function setupCommunityApi(app) {
             const count = Array.isArray(colonies)
                 ? colonies.filter(c => Array.isArray(c && c.installedApps) && c.installedApps.some(ia => ia && ia.id === item.id)).length
                 : 0;
-            return { ...item, colonyCount: count, serverCount: `${count} Colony` };
+            return normalizeActivityCatalogItem(item, count);
         });
         return reply.send(enriched);
     };
@@ -6552,7 +6569,7 @@ async function setupCommunityApi(app) {
         if (!item) {
             return reply.send({ id, colonyCount: count, serverCount: `${count} Colony` });
         }
-        return reply.send({ ...item, colonyCount: count, serverCount: `${count} Colony` });
+        return reply.send(normalizeActivityCatalogItem(item, count));
     };
     const createActivityCatalogHandler = async (req, reply) => {
         const body = req.body || {};
