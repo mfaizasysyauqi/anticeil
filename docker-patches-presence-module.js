@@ -4871,35 +4871,97 @@ async function setupCommunityApi(app) {
 
     async function findDbUser(ds, query) {
         if (!ds || !query) return null;
-        const clean = String(query).trim().replace(/^@/, '').toLowerCase();
+        const raw = String(query).trim();
+        const clean = raw.replace(/^@/, '').toLowerCase();
+        if (!clean) return null;
         try {
             const rows = await ds.query(`
-                SELECT u.id, ui."firstName", ui."lastName", ui.email, ui."imageUrl"
+                SELECT u.id, ui."firstName", ui."lastName", ui.email, ui."imageUrl", p.avatar_url
                 FROM "user" u
                 LEFT JOIN "user_identity" ui ON u."identityId" = ui.id
+                LEFT JOIN "anticeil_user_profiles" p ON (p.user_id = u.id OR p.user_id = ui.id)
                 WHERE u.id = $1
+                   OR ui.id = $1
                    OR LOWER(ui.email) = $2
                    OR LOWER(ui.email) LIKE $3
+                   OR REGEXP_REPLACE(LOWER(SPLIT_PART(ui.email, '@', 1)), '[^a-z0-9_]', '', 'g') = $2
                    OR LOWER(ui."firstName") = $2
                    OR LOWER(ui."lastName") = $2
-                   OR LOWER(CONCAT(ui."firstName", ' ', ui."lastName")) = $2
+                   OR LOWER(TRIM(CONCAT(COALESCE(ui."firstName", ''), ' ', COALESCE(ui."lastName", '')))) = $2
                 LIMIT 1
-            `, [query, clean, `${clean}@%`]);
+            `, [raw, clean, `${clean}@%`]);
             if (rows && rows[0]) {
                 const u = rows[0];
                 const name = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email?.split('@')[0] || 'Pengguna Anticeil';
                 const username = u.email ? u.email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '') : null;
+                let avatar = u.avatar_url || u.imageUrl || null;
+                if (avatar && (avatar.includes('logo.png') || avatar.includes('logo.svg') || avatar.includes('brand-assets'))) {
+                    avatar = null;
+                }
                 return {
                     id: u.id,
                     name,
                     username,
                     email: u.email || '',
-                    avatar: u.imageUrl || null
+                    avatar
                 };
             }
         } catch (e) {}
         return null;
     }
+
+    const searchUsersHandler = async (req, reply) => {
+        await ensureTables();
+        const rawQuery = String(req.query?.q || req.query?.query || '').trim();
+        const clean = rawQuery.replace(/^@/, '').toLowerCase();
+        if (!clean) return reply.send([]);
+        const ds = await getDb();
+        if (!ds || !dbReady) return reply.send([]);
+        try {
+            const pattern = `%${clean}%`;
+            const rows = await ds.query(`
+                SELECT DISTINCT ON (u.id)
+                    u.id,
+                    ui."firstName",
+                    ui."lastName",
+                    ui.email,
+                    ui."imageUrl",
+                    p.avatar_url
+                FROM "user" u
+                LEFT JOIN "user_identity" ui ON u."identityId" = ui.id
+                LEFT JOIN "anticeil_user_profiles" p ON (p.user_id = u.id OR p.user_id = ui.id)
+                WHERE u.id = $1
+                   OR ui.id = $1
+                   OR LOWER(ui.email) LIKE $2
+                   OR REGEXP_REPLACE(LOWER(SPLIT_PART(ui.email, '@', 1)), '[^a-z0-9_]', '', 'g') LIKE $2
+                   OR LOWER(ui."firstName") LIKE $2
+                   OR LOWER(ui."lastName") LIKE $2
+                   OR LOWER(TRIM(CONCAT(COALESCE(ui."firstName", ''), ' ', COALESCE(ui."lastName", '')))) LIKE $2
+                ORDER BY u.id
+                LIMIT 50
+            `, [rawQuery, pattern]);
+            const results = (rows || []).map((u) => {
+                const name = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email?.split('@')[0] || 'Pengguna Anticeil';
+                const username = u.email ? u.email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '') : null;
+                let avatar = u.avatar_url || u.imageUrl || null;
+                if (avatar && (avatar.includes('logo.png') || avatar.includes('logo.svg') || avatar.includes('brand-assets'))) {
+                    avatar = null;
+                }
+                return {
+                    id: u.id,
+                    name,
+                    username,
+                    email: u.email || '',
+                    avatar,
+                    status: 'online'
+                };
+            });
+            return reply.send(results);
+        } catch (e) {
+            console.error('[searchUsersHandler] Error:', e);
+            return reply.send([]);
+        }
+    };
 
     // ── FRIENDS HANDLERS ──
     const getFriendsHandler = async (req, reply) => {
@@ -7010,8 +7072,9 @@ async function setupCommunityApi(app) {
         app.post(`${prefix}/messages/:id/pin`, togglePinHandler);
         app.post(`${prefix}/messages/:id/claim-gift`, claimGiftHandler);
 
-        // Members
+        // Members & User Search
         app.get(`${prefix}/members`, getMembersHandler);
+        app.get(`${prefix}/users/search`, searchUsersHandler);
 
         // Hub Stickers, Emojis, & Sounds
         app.get(`${prefix}/hubs/:hubId/stickers`, getHubStickersHandler);
