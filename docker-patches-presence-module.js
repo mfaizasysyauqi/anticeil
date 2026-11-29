@@ -4895,28 +4895,32 @@ async function setupCommunityApi(app) {
     // ── FRIENDS HANDLERS ──
     const getFriendsHandler = async (req, reply) => {
         await ensureTables();
-        const userId = getReqUserId(req);
+        const userId = req.query?.userId || getReqUserId(req);
         const ds = await getDb();
-        if (ds && dbReady) {
+        if (ds && dbReady && userId && userId !== 'default-user') {
             try {
                 const rows = await ds.query(`
-                    SELECT 
-                        f.id,
-                        f.friend_id,
-                        COALESCE(NULLIF(TRIM(CONCAT(ui."firstName", ' ', ui."lastName")), ''), ui.email, f.friend_name) as real_name,
+                    SELECT DISTINCT ON (other_user_id)
+                        CASE WHEN f.user_id = $1 THEN f.friend_id ELSE f.user_id END as other_user_id,
+                        COALESCE(
+                            NULLIF(TRIM(CONCAT(ui."firstName", ' ', ui."lastName")), ''),
+                            ui.email,
+                            CASE WHEN f.user_id = $1 THEN f.friend_name ELSE 'Pengguna Anticeil' END
+                        ) as real_name,
                         ui.email as real_email,
-                        COALESCE(ui."imageUrl", f.friend_avatar) as real_avatar,
+                        COALESCE(ui."imageUrl", CASE WHEN f.user_id = $1 THEN f.friend_avatar ELSE NULL END) as real_avatar,
                         f.status,
                         f.created_at
                     FROM anticeil_friends f
-                    LEFT JOIN "user" u ON f.friend_id = u.id
+                    LEFT JOIN "user" u ON (CASE WHEN f.user_id = $1 THEN f.friend_id ELSE f.user_id END) = u.id
                     LEFT JOIN "user_identity" ui ON u."identityId" = ui.id
-                    WHERE f.user_id = $1
-                    ORDER BY f.created_at DESC
+                    WHERE (f.user_id = $1 OR f.friend_id = $1)
+                      AND (CASE WHEN f.user_id = $1 THEN f.friend_id ELSE f.user_id END) != $1
+                    ORDER BY other_user_id, f.created_at DESC
                 `, [userId]);
 
                 return reply.send((rows || []).map(r => ({
-                    id: r.friend_id || r.id,
+                    id: r.other_user_id,
                     name: r.real_name || 'Pengguna Anticeil',
                     username: r.real_email ? r.real_email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '') : null,
                     avatar: r.real_avatar || null,
