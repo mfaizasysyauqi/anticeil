@@ -121,9 +121,12 @@ export const communityService = {
         projectId: COMMUNITY_PROJECT_ID,
         prefixes: prefixes.map((p) => `comm_${p}`),
       });
-    } catch {
-      // Ignore DB error if offline
+    } catch (err) {
+      console.error('[communityService.clearColonies] DB delete error:', err);
     }
+
+    // Explicitly reset community_colonies to [] in memory, backup, and DB
+    await communityService.set('community_colonies', []);
 
     return { memoryKeysRemoved, dbRowsRemoved };
   },
