@@ -2709,11 +2709,13 @@ async function setupCommunityApi(app) {
             try {
                 let query = '';
                 let params = [];
+                const countSub = `(SELECT COUNT(DISTINCT mc.user_id)::int FROM anticeil_community_members mc WHERE mc.hub_id = h.id) as members_count`;
                 if (isAll) {
-                    query = 'SELECT h.* FROM anticeil_community_hubs h ORDER BY h.created_at ASC';
+                    query = `SELECT h.*, ${countSub} FROM anticeil_community_hubs h ORDER BY h.created_at ASC`;
                 } else if (userId && userId !== 'default-user') {
                     query = `
                         SELECT DISTINCT h.*, 
+                            ${countSub},
                             CASE 
                                 WHEN h.owner_id = $1 THEN 'owner'
                                 WHEN m.role IS NOT NULL THEN m.role
@@ -2728,11 +2730,13 @@ async function setupCommunityApi(app) {
                     `;
                     params = [userId];
                 } else {
-                    query = "SELECT h.* FROM anticeil_community_hubs h WHERE h.id = 'anticeil' ORDER BY h.created_at ASC";
+                    query = `SELECT h.*, ${countSub} FROM anticeil_community_hubs h WHERE h.id = 'anticeil' ORDER BY h.created_at ASC`;
                 }
                 const rows = await ds.query(query, params);
                 if (rows && rows.length > 0) {
-                    return rows.map(r => ({
+                    return rows.map(r => {
+                        const realCount = Number(r.members_count || 0) > 0 ? Number(r.members_count) : (r.owner_id ? 1 : 0);
+                        return {
                         id: r.id,
                         name: r.name,
                         iconType: r.icon_type || 'code',
@@ -2745,6 +2749,8 @@ async function setupCommunityApi(app) {
                         ownerId: r.owner_id || null,
                         isPublic: r.is_public !== false,
                         visibility: r.visibility || 'public',
+                        membersCount: realCount,
+                        onlineCount: realCount,
                         tags: r.tags ? (typeof r.tags === 'string' ? JSON.parse(r.tags) : r.tags) : ['komunitas'],
                         emojis: r.emojis ? (typeof r.emojis === 'string' ? JSON.parse(r.emojis) : r.emojis) : [],
                         boostsCount: Number(r.boosts_count || 0),
@@ -2754,7 +2760,8 @@ async function setupCommunityApi(app) {
                         serverTag: r.server_tag ? (typeof r.server_tag === 'string' ? JSON.parse(r.server_tag) : r.server_tag) : undefined,
                         accessSettings: r.access_settings ? (typeof r.access_settings === 'string' ? JSON.parse(r.access_settings) : r.access_settings) : undefined,
                         installedApps: r.installed_apps ? (typeof r.installed_apps === 'string' ? JSON.parse(r.installed_apps) : r.installed_apps) : []
-                    }));
+                        };
+                    });
                 }
             } catch (e) {
                 console.error('[getHubsHandler] Error querying hubs:', e);
@@ -2792,7 +2799,7 @@ async function setupCommunityApi(app) {
             try {
                 const rows = await ds.query(
                     `SELECT h.*, 
-                        COUNT(m.id) as members_count
+                        COUNT(DISTINCT m.user_id)::int as members_count
                      FROM anticeil_community_hubs h
                      LEFT JOIN anticeil_community_members m ON m.hub_id = h.id
                      WHERE h.id != 'anticeil'
@@ -3992,7 +3999,7 @@ async function setupCommunityApi(app) {
         if (ds && dbReady) {
             try {
                 const rows = await ds.query(
-                    `SELECT
+                    `SELECT DISTINCT ON (m.user_id)
                         m.user_id as id,
                         m.role,
                         m.role_label as "roleLabel",
@@ -4005,7 +4012,7 @@ async function setupCommunityApi(app) {
                      LEFT JOIN "user" u ON u.id = m.user_id
                      LEFT JOIN "user_identity" ui ON u."identityId" = ui.id
                      WHERE m.hub_id = $1
-                     ORDER BY CASE WHEN m.role = 'owner' THEN 1 WHEN m.role = 'admin' THEN 2 ELSE 3 END ASC`,
+                     ORDER BY m.user_id, CASE WHEN m.role = 'owner' THEN 1 WHEN m.role = 'admin' THEN 2 ELSE 3 END ASC`,
                     [hubId]
                 );
                 return reply.send((rows || []).map(r => {
