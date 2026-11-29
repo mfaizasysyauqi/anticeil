@@ -6034,16 +6034,37 @@ async function setupCommunityApi(app) {
     const getYouTubeSearchHandler = async (req, reply) => {
         const query = (req.query?.q || '').trim();
         const category = (req.query?.category || '').trim();
-        const cacheKey = query ? `q:${query.toLowerCase()}` : `cat:${category || 'trending'}`;
+        const page = Math.max(1, parseInt(req.query?.page || '1', 10) || 1);
+        const cacheKey = `${query ? `q:${query.toLowerCase()}` : `cat:${category || 'trending'}`}:p:${page}`;
 
         const cached = ytScrapeCache.get(cacheKey);
         if (cached && Date.now() - cached.timestamp < 1000 * 60 * 30) {
-            return reply.send({ items: cached.items });
+            return reply.send({ items: cached.items, page, hasMore: cached.items.length > 0 });
+        }
+
+        const DISCOVERY_QUERIES = [
+            'trending music videos',
+            'popular gaming highlights',
+            'lofi hip hop beats live',
+            'indonesian trending music',
+            'tech review documentary',
+            'anime ost live concert',
+            'street food travel vlog',
+            'acoustic chill playlist',
+        ];
+        const SEARCH_PAGE_SUFFIXES = ['', 'official', 'live', 'mix', 'full', 'highlights'];
+
+        let effectiveQuery = query;
+        if (!effectiveQuery && page > 1) {
+            effectiveQuery = DISCOVERY_QUERIES[(page - 2) % DISCOVERY_QUERIES.length];
+        } else if (effectiveQuery && page > 1) {
+            const suffix = SEARCH_PAGE_SUFFIXES[(page - 1) % SEARCH_PAGE_SUFFIXES.length];
+            if (suffix) effectiveQuery = `${effectiveQuery} ${suffix}`;
         }
 
         try {
-            const searchUrl = query
-                ? `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`
+            const searchUrl = effectiveQuery
+                ? `https://www.youtube.com/results?search_query=${encodeURIComponent(effectiveQuery)}`
                 : `https://www.youtube.com/feed/trending`;
 
             const controller = new AbortController();
@@ -6127,13 +6148,14 @@ async function setupCommunityApi(app) {
                 }
             }
 
-            const limitedItems = items.slice(0, 24);
+            const limitedItems = items.slice(0, 16);
             if (limitedItems.length > 0) {
                 ytScrapeCache.set(cacheKey, { timestamp: Date.now(), items: limitedItems });
             }
-            return reply.send({ items: limitedItems });
+            return reply.send({ items: limitedItems, page, hasMore: limitedItems.length > 0 && page < 10 });
         } catch (err) {
-            return reply.send({ items: cached ? cached.items : [] });
+            const fallbackItems = cached ? cached.items : [];
+            return reply.send({ items: fallbackItems, page, hasMore: false });
         }
     };
 
