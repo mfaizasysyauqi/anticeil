@@ -3180,7 +3180,6 @@ async function setupCommunityApi(app) {
         const ds = await getDb();
         const { id } = req.params;
         const platformId = await resolvePlatformId(req, ds);
-        const { name, description, color, icon, iconUrl, tags, emojis, boostsCount, boostTier, onboarding, safetySettings, serverTag, accessSettings, installedApps } = req.body || {};
         const { name, description, color, icon, iconUrl, serverBannerUrl, tags, emojis, boostsCount, boostTier, onboarding, safetySettings, serverTag, accessSettings, installedApps } = req.body || {};
 
         if (ds && dbReady) {
