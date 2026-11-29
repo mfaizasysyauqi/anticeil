@@ -608,7 +608,7 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
           id: 'chess',
           title: 'Anticeil Chess',
           bannerTitle: 'ANTICEIL CHESS',
-          developer: 'Anticeil Native',
+          developer: 'Anticeil Official',
           category: 'game',
           bannerGradient: 'from-amber-700 via-stone-800 to-zinc-950',
           bannerImage: 'https://images.unsplash.com/photo-1529699211952-734e80c4d42b?auto=format&fit=crop&w=1200&q=80',
@@ -635,7 +635,7 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
           id: 'whiteboard',
           title: 'Jamspace Whiteboard',
           bannerTitle: 'JAMSPACE',
-          developer: 'Anticeil Native',
+          developer: 'Anticeil Official',
           category: 'productivity',
           bannerGradient: 'from-blue-600 via-indigo-700 to-slate-950',
           bannerImage: 'https://images.unsplash.com/photo-1513542789411-b6a5d4f31634?auto=format&fit=crop&w=1200&q=80',
@@ -662,7 +662,7 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
           id: 'screenshare',
           title: 'Share Screen',
           bannerTitle: 'SHARE SCREEN',
-          developer: 'Anticeil Native',
+          developer: 'Anticeil Official',
           category: 'productivity',
           bannerGradient: 'from-violet-600 via-purple-700 to-zinc-950',
           bannerImage: 'https://images.unsplash.com/photo-1517694712202-14dd9538aa97?auto=format&fit=crop&w=1200&q=80',
@@ -694,7 +694,8 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
     }
     return list.map((item: any) => {
       const colonyCount = countAppColonies(colonies, item.id);
-      return { ...item, colonyCount, serverCount: `${colonyCount} Colony` };
+      const developer = item.developer === 'Anticeil Native' ? 'Anticeil Official' : item.developer;
+      return { ...item, developer, colonyCount, serverCount: `${colonyCount} Colony` };
     });
   });
 
@@ -711,7 +712,8 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
       return reply.status(StatusCodes.NOT_FOUND).send({ error: 'Activity app not found' });
     }
     const colonyCount = countAppColonies(colonies, item.id);
-    return { ...item, colonyCount, serverCount: `${colonyCount} Colony` };
+    const developer = item.developer === 'Anticeil Native' ? 'Anticeil Official' : item.developer;
+    return { ...item, developer, colonyCount, serverCount: `${colonyCount} Colony` };
   });
 
   app.post('/community/activities/catalog', {
