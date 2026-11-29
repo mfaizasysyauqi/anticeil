@@ -7334,6 +7334,104 @@ async function setupCommunityApi(app) {
         return reply.send({ success: true, backupCodes });
     };
 
+    const getConnectionsHandler = async (req, reply) => {
+        const userId = getReqUserId(req);
+        if (!userId || userId === 'default-user') return reply.send([]);
+        const list = await kvGet(`community_connections_${userId}`, []);
+        return reply.send(Array.isArray(list) ? list : []);
+    };
+    const createConnectionHandler = async (req, reply) => {
+        const userId = getReqUserId(req);
+        if (!userId || userId === 'default-user') {
+            return reply.status(401).send({ message: 'Silakan masuk terlebih dahulu.' });
+        }
+        const body = req.body || {};
+        const platformId = String(body.platformId || '').trim().toLowerCase();
+        const rawHandle = String(body.accountName || '').trim().replace(/^@/, '');
+        if (!platformId || !rawHandle) {
+            return reply.status(400).send({ message: 'Platform dan username wajib diisi.' });
+        }
+        let verifiedConn = null;
+        if (platformId === 'github') {
+            const ghRes = await fetch(`https://api.github.com/users/${encodeURIComponent(rawHandle)}`, {
+                headers: { 'User-Agent': 'Anticeil-App', Accept: 'application/vnd.github+json' },
+            });
+            if (!ghRes.ok) {
+                return reply.status(400).send({ message: `Akun GitHub "@${rawHandle}" tidak ditemukan.` });
+            }
+            const gh = await ghRes.json();
+            verifiedConn = {
+                platformId: 'github',
+                platformName: 'GitHub',
+                icon: 'github',
+                accountName: gh.login || rawHandle,
+                displayName: gh.name || gh.login || rawHandle,
+                profileUrl: gh.html_url || `https://github.com/${gh.login || rawHandle}`,
+                avatarUrl: gh.avatar_url || null,
+                bio: gh.bio || null,
+                publicRepos: typeof gh.public_repos === 'number' ? gh.public_repos : undefined,
+            };
+        } else if (platformId === 'bluesky') {
+            const actor = rawHandle.includes('.') ? rawHandle : `${rawHandle}.bsky.social`;
+            const bskyRes = await fetch(`https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(actor)}`);
+            if (!bskyRes.ok) {
+                return reply.status(400).send({ message: `Akun Bluesky "${actor}" tidak ditemukan.` });
+            }
+            const bsky = await bskyRes.json();
+            verifiedConn = {
+                platformId: 'bluesky',
+                platformName: 'Bluesky',
+                icon: 'bluesky',
+                accountName: bsky.handle || actor,
+                displayName: bsky.displayName || bsky.handle || actor,
+                profileUrl: `https://bsky.app/profile/${bsky.handle || actor}`,
+                avatarUrl: bsky.avatar || null,
+                bio: bsky.description || null,
+            };
+        } else {
+            return reply.status(400).send({ message: 'Hanya platform terverifikasi (GitHub & Bluesky) yang didukung saat ini.' });
+        }
+
+        const key = `community_connections_${userId}`;
+        const list = await kvGet(key, []);
+        const newConn = {
+            id: `conn_${platformId}_${Date.now()}`,
+            ...verifiedConn,
+            displayOnProfile: body.displayOnProfile !== false,
+            displayStatus: body.displayStatus !== false,
+            verified: true,
+            connectedAt: new Date().toISOString(),
+        };
+        const updated = [
+            newConn,
+            ...(Array.isArray(list) ? list : []).filter(
+                c => !(c.platformId === platformId && String(c.accountName || '').toLowerCase() === String(newConn.accountName).toLowerCase())
+            ),
+        ];
+        await kvSet(key, updated);
+        return reply.send(newConn);
+    };
+    const updateConnectionHandler = async (req, reply) => {
+        const userId = getReqUserId(req);
+        if (!userId || userId === 'default-user') return reply.status(401).send({ message: 'Silakan masuk terlebih dahulu.' });
+        const { id } = req.params || {};
+        const key = `community_connections_${userId}`;
+        const list = await kvGet(key, []);
+        const body = req.body || {};
+        const updated = (Array.isArray(list) ? list : []).map(c => (c.id === id ? { ...c, ...body } : c));
+        await kvSet(key, updated);
+        return reply.send({ success: true, connection: updated.find(c => c.id === id) || null });
+    };
+    const deleteConnectionHandler = async (req, reply) => {
+        const userId = getReqUserId(req);
+        if (!userId || userId === 'default-user') return reply.status(401).send({ message: 'Silakan masuk terlebih dahulu.' });
+        const { id } = req.params || {};
+        const key = `community_connections_${userId}`;
+        const list = await kvGet(key, []);
+        await kvSet(key, (Array.isArray(list) ? list : []).filter(c => c.id !== id));
+        return reply.send({ success: true });
+    };
+
     // Direct Global Route Aliases for AI Command Center, Colony Categories, and Apps
     const directPrefixes = ['', '/api'];
     for (const dp of directPrefixes) {
@@ -7346,6 +7444,11 @@ async function setupCommunityApi(app) {
         app.post(`${dp}/v1/community/apps`, createCommunityAppHandler);
         app.put(`${dp}/v1/community/apps/:id`, updateCommunityAppHandler);
         app.delete(`${dp}/v1/community/apps/:id`, deleteCommunityAppHandler);
+
+        app.get(`${dp}/v1/community/connections`, getConnectionsHandler);
+        app.post(`${dp}/v1/community/connections`, createConnectionHandler);
+        app.put(`${dp}/v1/community/connections/:id`, updateConnectionHandler);
+        app.delete(`${dp}/v1/community/connections/:id`, deleteConnectionHandler);
 
         app.get(`${dp}/v1/ai-command-center/sessions`, getAiSessionsHandler);
         app.post(`${dp}/v1/ai-command-center/sessions`, createAiSessionHandler);
