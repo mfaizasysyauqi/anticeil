@@ -3220,7 +3220,6 @@ async function setupCommunityApi(app) {
                         accessSettings !== undefined ? (typeof accessSettings === 'string' ? accessSettings : JSON.stringify(accessSettings)) : null,
                         installedApps !== undefined ? (typeof installedApps === 'string' ? installedApps : JSON.stringify(installedApps)) : null,
                         id,
-                        platformId
                         platformId,
                         serverBannerUrl !== undefined,
                         serverBannerUrl ? serverBannerUrl : null
