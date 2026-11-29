@@ -693,6 +693,14 @@ async function setupCommunityApi(app) {
                     ALTER TABLE anticeil_user_profiles ADD COLUMN IF NOT EXISTS avatar_url TEXT;
                     ALTER TABLE anticeil_user_profiles ADD COLUMN IF NOT EXISTS banner_url TEXT;
 
+                    CREATE TABLE IF NOT EXISTS anticeil_blocked_users (
+                        id VARCHAR(128) PRIMARY KEY,
+                        user_id VARCHAR(128) NOT NULL,
+                        blocked_user_id VARCHAR(128) NOT NULL,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                        UNIQUE(user_id, blocked_user_id)
+                    );
+
                     CREATE TABLE IF NOT EXISTS anticeil_user_subscriptions (
                         user_id VARCHAR(128) PRIMARY KEY,
                         plan_id VARCHAR(64) NOT NULL DEFAULT 'free',
@@ -1503,6 +1511,33 @@ async function setupCommunityApi(app) {
         messageRateLimitMap[clientKey].push(now);
 
         const ds = await getDb();
+        // DM Block Enforcement
+        if (ds && dbReady && typeof channelId === 'string' && channelId.startsWith('dm-')) {
+            try {
+                const senderId = getReqUserId(req) || body.senderId;
+                const rest = channelId.slice(3);
+                let peerId = null;
+                if (senderId && rest.startsWith(`${senderId}-`)) {
+                    peerId = rest.slice(senderId.length + 1);
+                } else if (senderId && rest.endsWith(`-${senderId}`)) {
+                    peerId = rest.slice(0, rest.length - senderId.length - 1);
+                } else if (rest && rest !== senderId) {
+                    peerId = rest;
+                }
+                if (senderId && peerId) {
+                    const blockedRows = await ds.query(
+                        'SELECT 1 FROM anticeil_blocked_users WHERE (user_id = $1 AND blocked_user_id = $2) OR (user_id = $2 AND blocked_user_id = $1) LIMIT 1',
+                        [senderId, peerId]
+                    );
+                    if (blockedRows && blockedRows.length > 0) {
+                        return reply.status(403).send({
+                            message: 'Pesan tidak dapat dikirim karena salah satu pengguna memblokir.',
+                        });
+                    }
+                }
+            } catch (e) {}
+        }
+
         // AutoMod & Colony Safety Interceptor
         if (ds && dbReady) {
             try {
@@ -5098,6 +5133,15 @@ async function setupCommunityApi(app) {
 
         if (ds && dbReady) {
             try {
+                // Check if either user has blocked the other
+                const blockedRows = await ds.query(
+                    'SELECT 1 FROM anticeil_blocked_users WHERE (user_id = $1 AND blocked_user_id = $2) OR (user_id = $2 AND blocked_user_id = $1)',
+                    [userId, resolvedReceiverId]
+                );
+                if (blockedRows && blockedRows.length > 0) {
+                    return reply.status(403).send({ message: 'Tidak dapat mengirim permintaan pertemanan karena salah satu pengguna memblokir' });
+                }
+
                 // Check if already friends
                 const existingFriends = await ds.query(
                     'SELECT 1 FROM anticeil_friends WHERE (user_id = $1 AND friend_id = $2) OR (user_id = $2 AND friend_id = $1)',
@@ -5202,9 +5246,102 @@ async function setupCommunityApi(app) {
         if (ds && dbReady) {
             try {
                 await ds.query('DELETE FROM anticeil_friends WHERE (user_id = $1 AND friend_id = $2) OR (user_id = $2 AND friend_id = $1)', [userId, friendId]);
+                if (app.io) {
+                    app.io.emit('COMMUNITY_FRIEND_REMOVED', { userId, friendId });
+                }
             } catch (e) {}
         }
         return reply.send({ success: true, friendId });
+    };
+
+    // ── BLOCK / UNBLOCK HANDLERS ──
+    const getBlockedUsersHandler = async (req, reply) => {
+        await ensureTables();
+        const userId = req.query?.userId || getReqUserId(req);
+        const ds = await getDb();
+        if (ds && dbReady && userId && userId !== 'default-user') {
+            try {
+                const rows = await ds.query(
+                    'SELECT blocked_user_id, created_at FROM anticeil_blocked_users WHERE user_id = $1 ORDER BY created_at DESC',
+                    [userId]
+                );
+                const results = [];
+                for (const r of rows || []) {
+                    const u = await getDbUserProfile(ds, r.blocked_user_id);
+                    results.push({
+                        id: r.blocked_user_id,
+                        name: u?.name || 'Pengguna Anticeil',
+                        username: u?.username || null,
+                        avatar: u?.avatar || null,
+                        blockedAt: r.created_at,
+                    });
+                }
+                return reply.send(results);
+            } catch (e) {
+                console.error('[getBlockedUsersHandler] Error:', e);
+            }
+        }
+        return reply.send([]);
+    };
+
+    const blockUserHandler = async (req, reply) => {
+        await ensureTables();
+        const userId = getReqUserId(req);
+        const targetUserId = req.body?.targetUserId || req.body?.userId;
+        if (!targetUserId) {
+            return reply.status(400).send({ message: 'targetUserId wajib diisi' });
+        }
+        if (targetUserId === userId) {
+            return reply.status(400).send({ message: 'Tidak bisa memblokir diri sendiri' });
+        }
+        const ds = await getDb();
+        if (ds && dbReady) {
+            try {
+                const id = `blk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+                await ds.query(
+                    'INSERT INTO anticeil_blocked_users (id, user_id, blocked_user_id) VALUES ($1, $2, $3) ON CONFLICT (user_id, blocked_user_id) DO NOTHING',
+                    [id, userId, targetUserId]
+                );
+                // Blocking automatically unfriends and removes pending friend requests
+                await ds.query(
+                    'DELETE FROM anticeil_friends WHERE (user_id = $1 AND friend_id = $2) OR (user_id = $2 AND friend_id = $1)',
+                    [userId, targetUserId]
+                );
+                await ds.query(
+                    'DELETE FROM anticeil_friend_requests WHERE (sender_id = $1 AND receiver_id = $2) OR (sender_id = $2 AND receiver_id = $1)',
+                    [userId, targetUserId]
+                );
+                if (app.io) {
+                    app.io.emit('COMMUNITY_USER_BLOCKED', { userId, targetUserId });
+                }
+                return reply.send({ success: true, targetUserId });
+            } catch (e) {
+                console.error('[blockUserHandler] Error:', e);
+                return reply.status(500).send({ message: 'Gagal memblokir pengguna' });
+            }
+        }
+        return reply.send({ success: true, targetUserId });
+    };
+
+    const unblockUserHandler = async (req, reply) => {
+        await ensureTables();
+        const userId = getReqUserId(req);
+        const { targetUserId } = req.params;
+        const ds = await getDb();
+        if (ds && dbReady && targetUserId) {
+            try {
+                await ds.query(
+                    'DELETE FROM anticeil_blocked_users WHERE user_id = $1 AND blocked_user_id = $2',
+                    [userId, targetUserId]
+                );
+                if (app.io) {
+                    app.io.emit('COMMUNITY_USER_UNBLOCKED', { userId, targetUserId });
+                }
+            } catch (e) {
+                console.error('[unblockUserHandler] Error:', e);
+            }
+        }
+        return reply.send({ success: true, targetUserId });
     };
 
     // ── SERVER INVITATIONS HANDLERS ──
@@ -7126,6 +7263,9 @@ async function setupCommunityApi(app) {
         app.post(`${prefix}/friends/request/:id/accept`, acceptFriendRequestHandler);
         app.post(`${prefix}/friends/request/:id/ignore`, ignoreFriendRequestHandler);
         app.delete(`${prefix}/friends/:friendId`, deleteFriendHandler);
+        app.get(`${prefix}/users/blocked`, getBlockedUsersHandler);
+        app.post(`${prefix}/users/block`, blockUserHandler);
+        app.delete(`${prefix}/users/block/:targetUserId`, unblockUserHandler);
 
         // Server Invitations (Fullstack database pending server invites)
         app.get(`${prefix}/server-invitations`, getServerInvitationsHandler);
