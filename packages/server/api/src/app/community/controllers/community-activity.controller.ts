@@ -527,7 +527,7 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
           developer: 'Anticeil Official',
           category: 'productivity',
           bannerGradient: 'from-blue-600 via-indigo-800 to-zinc-950',
-          bannerImage: 'https://images.unsplash.com/photo-1644088379091-d574269d422f?auto=format&fit=crop&w=1200&q=80',
+          bannerImage: '/images/apps/anticeil-flow-banner.svg',
           iconBg: 'bg-primary/10 border border-primary/20',
           iconColor: 'text-primary',
           iconName: 'AnticeilLogo',
@@ -555,7 +555,7 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
           developer: 'YouTube',
           category: 'entertainment',
           bannerGradient: 'from-red-600 via-rose-700 to-zinc-950',
-          bannerImage: 'https://images.unsplash.com/photo-1611162616475-46b635cb6868?auto=format&fit=crop&w=1200&q=80',
+          bannerImage: '/images/apps/watch-together-banner.svg',
           iconBg: 'bg-red-500/10 border border-red-500/20',
           iconColor: 'text-[#ff0000]',
           iconName: 'YouTubeIcon',
@@ -692,11 +692,18 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
         return { ...item, colonyCount, serverCount: `${colonyCount} Colony` };
       });
     }
-    return list.map((item: any) => {
+    const normalizeCatalogItem = (item: any) => {
       const colonyCount = countAppColonies(colonies, item.id);
       const developer = item.developer === 'Anticeil Native' ? 'Anticeil Official' : item.developer;
-      return { ...item, developer, colonyCount, serverCount: `${colonyCount} Colony` };
-    });
+      let bannerImage = item.bannerImage;
+      if (item.id === 'anticeil-flow' && typeof bannerImage === 'string' && bannerImage.includes('photo-1644088379091-d574269d422f')) {
+        bannerImage = '/images/apps/anticeil-flow-banner.svg';
+      } else if (item.id === 'watch-together' && typeof bannerImage === 'string' && bannerImage.includes('photo-1611162616475-46b635cb6868')) {
+        bannerImage = '/images/apps/watch-together-banner.svg';
+      }
+      return { ...item, developer, bannerImage, colonyCount, serverCount: `${colonyCount} Colony` };
+    };
+    return list.map(normalizeCatalogItem);
   });
 
   app.get('/community/activities/catalog/:id', {
@@ -713,7 +720,13 @@ export const communityActivityController: FastifyPluginAsyncZod = async (app) =>
     }
     const colonyCount = countAppColonies(colonies, item.id);
     const developer = item.developer === 'Anticeil Native' ? 'Anticeil Official' : item.developer;
-    return { ...item, developer, colonyCount, serverCount: `${colonyCount} Colony` };
+    let bannerImage = item.bannerImage;
+    if (item.id === 'anticeil-flow' && typeof bannerImage === 'string' && bannerImage.includes('photo-1644088379091-d574269d422f')) {
+      bannerImage = '/images/apps/anticeil-flow-banner.svg';
+    } else if (item.id === 'watch-together' && typeof bannerImage === 'string' && bannerImage.includes('photo-1611162616475-46b635cb6868')) {
+      bannerImage = '/images/apps/watch-together-banner.svg';
+    }
+    return { ...item, developer, bannerImage, colonyCount, serverCount: `${colonyCount} Colony` };
   });
 
   app.post('/community/activities/catalog', {
