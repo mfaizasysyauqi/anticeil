@@ -3180,6 +3180,7 @@ async function setupCommunityApi(app) {
         const ds = await getDb();
         const { id } = req.params;
         const platformId = await resolvePlatformId(req, ds);
+        const { name, description, color, icon, iconUrl, tags, emojis, boostsCount, boostTier, onboarding, safetySettings, serverTag, accessSettings, installedApps } = req.body || {};
         const { name, description, color, icon, iconUrl, serverBannerUrl, tags, emojis, boostsCount, boostTier, onboarding, safetySettings, serverTag, accessSettings, installedApps } = req.body || {};
 
         if (ds && dbReady) {
@@ -3220,6 +3221,7 @@ async function setupCommunityApi(app) {
                         accessSettings !== undefined ? (typeof accessSettings === 'string' ? accessSettings : JSON.stringify(accessSettings)) : null,
                         installedApps !== undefined ? (typeof installedApps === 'string' ? installedApps : JSON.stringify(installedApps)) : null,
                         id,
+                        platformId
                         platformId,
                         serverBannerUrl !== undefined,
                         serverBannerUrl ? serverBannerUrl : null
@@ -4914,7 +4916,9 @@ async function setupCommunityApi(app) {
                         COALESCE(
                             NULLIF(TRIM(CONCAT(ui."firstName", ' ', ui."lastName")), ''),
                             ui.email,
-                            CASE WHEN f.user_id = $1 THEN f.friend_name ELSE 'Pengguna Anticeil' END
+                            CASE WHEN f.user_id = $1 THEN NULLIF(f.friend_name, '') ELSE NULL END,
+                            CASE WHEN f.user_id = $1 THEN NULLIF(f.friend_username, '') ELSE NULL END,
+                            CASE WHEN f.user_id = $1 THEN f.friend_id ELSE f.user_id END
                         ) as real_name,
                         ui.email as real_email,
                         COALESCE(ui."imageUrl", CASE WHEN f.user_id = $1 THEN f.friend_avatar ELSE NULL END) as real_avatar,
@@ -5070,7 +5074,7 @@ async function setupCommunityApi(app) {
     const acceptFriendRequestHandler = async (req, reply) => {
         await ensureTables();
         const { id } = req.params;
-        const userId = getReqUserId(req);
+        const userId = req.body?.userId || req.query?.userId || getReqUserId(req);
         const ds = await getDb();
         if (ds && dbReady) {
             try {
