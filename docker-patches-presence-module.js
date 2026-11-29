@@ -4877,7 +4877,7 @@ async function setupCommunityApi(app) {
         if (!ds || !userId) return null;
         try {
             const rows = await ds.query(`
-                SELECT u.id, ui."firstName", ui."lastName", ui.email, ui."imageUrl", p.avatar_url
+                SELECT u.id, ui."firstName", ui."lastName", ui.email, ui."imageUrl", p.avatar_url, p.widgets
                 FROM "user" u
                 LEFT JOIN "user_identity" ui ON u."identityId" = ui.id
                 LEFT JOIN "anticeil_user_profiles" p ON (p.user_id = u.id OR p.user_id = ui.id)
@@ -4892,12 +4892,17 @@ async function setupCommunityApi(app) {
                 if (avatar && (avatar.includes('logo.png') || avatar.includes('logo.svg') || avatar.includes('brand-assets'))) {
                     avatar = null;
                 }
+                let widgets = {};
+                try {
+                    widgets = typeof u.widgets === 'string' ? JSON.parse(u.widgets) : (u.widgets || {});
+                } catch {}
                 return {
                     id: u.id,
                     name,
                     username,
                     email: u.email || '',
-                    avatar: avatar
+                    avatar: avatar,
+                    displayNameStyle: widgets.displayNameStyle || 'default',
                 };
             }
         } catch (e) {}
