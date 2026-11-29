@@ -903,13 +903,10 @@ async function setupCommunityApi(app) {
                 }
                 rows = Array.from(seenTypes.values());
 
-                // If a specific server has missing default channels (voice/forum/text), auto-create them
+                // If a specific server has no channels yet, auto-create 1 text (general) + 1 voice (General)
                 if (hubId && hubId !== 'anticeil') {
                     const serverRows = rows.filter(r => (r.hub_id || 'anticeil') === hubId);
-                    const types = serverRows.map(r => r.type || 'text');
-                    const hasGeneral = serverRows.some(r => (r.name || '').toLowerCase() === 'general' && (r.type === 'text' || !r.type));
-
-                    if (!hasGeneral) {
+                    if (serverRows.length === 0) {
                         const defaultChId = `ch-${hubId}-general`;
                         const defaultText = {
                             id: defaultChId,
@@ -929,12 +926,11 @@ async function setupCommunityApi(app) {
                             );
                             rows.unshift(defaultText);
                         } catch (e) {}
-                    }
-                    if (!types.includes('voice')) {
+
                         const voiceChId = `ch-${hubId}-voice`;
                         const defaultVoice = {
                             id: voiceChId,
-                            name: 'General Voice',
+                            name: 'General',
                             description: 'Saluran suara dan video',
                             category: 'CHANNELS',
                             hub_id: hubId,
@@ -949,27 +945,6 @@ async function setupCommunityApi(app) {
                                 [defaultVoice.id, defaultVoice.name, defaultVoice.description, defaultVoice.category, defaultVoice.hub_id, false, platformId, 'voice', false]
                             );
                             rows.push(defaultVoice);
-                        } catch (e) {}
-                    }
-                    if (!types.includes('forum')) {
-                        const forumChId = `ch-${hubId}-forum`;
-                        const defaultForum = {
-                            id: forumChId,
-                            name: 'forum-diskusi',
-                            description: 'Ruang diskusi terorganisir',
-                            category: 'CHANNELS',
-                            hub_id: hubId,
-                            is_direct_message: false,
-                            platform_id: platformId,
-                            type: 'forum',
-                            is_private: false
-                        };
-                        try {
-                            await ds.query(
-                                'INSERT INTO anticeil_community_channels (id, name, description, category, hub_id, is_direct_message, platform_id, type, is_private) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING',
-                                [defaultForum.id, defaultForum.name, defaultForum.description, defaultForum.category, defaultForum.hub_id, false, platformId, 'forum', false]
-                            );
-                            rows.push(defaultForum);
                         } catch (e) {}
                     }
                 }
@@ -2821,89 +2796,47 @@ async function setupCommunityApi(app) {
                      FROM anticeil_community_hubs h
                      LEFT JOIN anticeil_community_members m ON m.hub_id = h.id
                      WHERE h.id != 'anticeil'
+                       AND COALESCE(h.is_public, true) = true
+                       AND COALESCE(h.visibility, 'public') != 'private'
                      GROUP BY h.id
                      ORDER BY h.boosts_count DESC, h.created_at ASC`
                 );
                 if (rows && rows.length > 0) {
-                    hubs = rows.map(r => ({
-                        id: r.id,
-                        name: r.name,
-                        iconType: r.icon_type || 'code',
-                        initials: r.initials || (r.name || 'SV').slice(0, 2).toUpperCase(),
-                        description: r.description || '',
-                        inviteCode: r.invite_code,
-                        color: r.color || 'bg-indigo-600',
-                        iconUrl: r.icon_url || null,
-                        role: 'member',
-                        tags: r.tags ? (typeof r.tags === 'string' ? JSON.parse(r.tags) : r.tags) : ['komunitas'],
-                        emojis: r.emojis ? (typeof r.emojis === 'string' ? JSON.parse(r.emojis) : r.emojis) : [],
-                        boostsCount: Number(r.boosts_count || 0),
-                        boostTier: Number(r.boost_tier || 0),
-                        membersCount: Math.max(Number(r.members_count || 1), 5),
-                        onlineCount: Math.max(Math.floor(Number(r.members_count || 1) * 0.4), 2),
-                        verified: Number(r.boost_tier || 0) >= 1 || (r.tags && r.tags.includes('verified'))
-                    }));
+                    hubs = rows.map(r => {
+                        const realCount = Number(r.members_count || 0) > 0 ? Number(r.members_count) : (r.owner_id ? 1 : 0);
+                        return {
+                            id: r.id,
+                            name: r.name,
+                            iconType: r.icon_type || 'code',
+                            initials: r.initials || (r.name || 'SV').slice(0, 2).toUpperCase(),
+                            description: r.description || '',
+                            inviteCode: r.invite_code,
+                            color: r.color || 'bg-indigo-600',
+                            iconUrl: r.icon_url || null,
+                            ownerId: r.owner_id || null,
+                            isPublic: r.is_public !== false,
+                            visibility: r.visibility || 'public',
+                            role: 'member',
+                            tags: r.tags ? (typeof r.tags === 'string' ? JSON.parse(r.tags) : r.tags) : ['komunitas'],
+                            emojis: r.emojis ? (typeof r.emojis === 'string' ? JSON.parse(r.emojis) : r.emojis) : [],
+                            boostsCount: Number(r.boosts_count || 0),
+                            boostTier: Number(r.boost_tier || 0),
+                            membersCount: realCount,
+                            onlineCount: realCount,
+                            verified: Number(r.boost_tier || 0) >= 1 || (r.tags && r.tags.includes('verified'))
+                        };
+                    });
                 }
             } catch (e) {}
         }
 
-        if (hubs.length === 0) {
-            hubs = memoryHubs.filter(h => h.id !== 'anticeil').map(h => ({
+        if (hubs.length === 0 && !(ds && dbReady)) {
+            hubs = memoryHubs.filter(h => h.id !== 'anticeil' && h.isPublic !== false && h.visibility !== 'private').map(h => ({
                 ...h,
-                membersCount: 12,
-                onlineCount: 4,
+                membersCount: 1,
+                onlineCount: 1,
                 verified: false,
             }));
-        }
-
-        // Add curated default discoverable colonies if list is sparse
-        if (hubs.length < 3) {
-            const defaults = [
-                {
-                    id: 'colony_gamers_id',
-                    name: 'Anticeil Gaming Lounge',
-                    description: 'Komunitas santai, main bareng minigame, diskusi strategi, dan kumpul kawan satu server.',
-                    initials: 'GL',
-                    iconType: 'gamepad',
-                    color: 'bg-emerald-600',
-                    tags: ['gaming', 'mabar', 'esports'],
-                    membersCount: 148,
-                    onlineCount: 42,
-                    verified: true,
-                    boostTier: 2,
-                },
-                {
-                    id: 'colony_devs_id',
-                    name: 'Developer & Tech Guild',
-                    description: 'Pusat diskusi Fullstack, React, TypeScript, Rust, AI coding agent, dan Cloudflare Workers.',
-                    initials: 'TG',
-                    iconType: 'code',
-                    color: 'bg-teal-700',
-                    tags: ['tech', 'coding', 'webdev'],
-                    membersCount: 230,
-                    onlineCount: 68,
-                    verified: true,
-                    boostTier: 3,
-                },
-                {
-                    id: 'colony_music_id',
-                    name: 'Lo-Fi & Music Jam',
-                    description: 'Ruang santai mendengarkan musik, voice jam, soundboard custom, dan diskusi audio synth.',
-                    initials: 'MJ',
-                    iconType: 'music',
-                    color: 'bg-cyan-700',
-                    tags: ['music', 'lofi', 'chill'],
-                    membersCount: 89,
-                    onlineCount: 19,
-                    verified: false,
-                    boostTier: 1,
-                },
-            ];
-            for (const d of defaults) {
-                if (!hubs.some(h => h.id === d.id)) {
-                    hubs.push(d);
-                }
-            }
         }
 
         // Apply filters
@@ -3182,6 +3115,18 @@ async function setupCommunityApi(app) {
             description: `Saluran obrolan umum untuk server ${name}`,
             category: 'CHANNELS',
             hubId: id,
+            type: 'text',
+            isDirectMessage: false,
+            platformId
+        };
+        const defaultVoiceId = `ch-${Date.now().toString(36)}-voice`;
+        const defaultVoiceChannel = {
+            id: defaultVoiceId,
+            name: 'General',
+            description: `Saluran suara & video untuk server ${name}`,
+            category: 'CHANNELS',
+            hubId: id,
+            type: 'voice',
             isDirectMessage: false,
             platformId
         };
@@ -3193,8 +3138,12 @@ async function setupCommunityApi(app) {
                     [hub.id, hub.name, hub.description, hub.iconType, hub.initials, hub.iconUrl, hub.inviteCode, hub.color, JSON.stringify(hub.tags), JSON.stringify(hub.emojis), 0, 0, platformId, userId, isPublic, hub.visibility]
                 );
                 await ds.query(
-                    'INSERT INTO anticeil_community_channels (id, name, description, category, hub_id, is_direct_message, platform_id) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (id) DO NOTHING',
-                    [defaultChannel.id, defaultChannel.name, defaultChannel.description, defaultChannel.category, defaultChannel.hubId, false, platformId]
+                    'INSERT INTO anticeil_community_channels (id, name, description, category, hub_id, is_direct_message, platform_id, type, is_private) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING',
+                    [defaultChannel.id, defaultChannel.name, defaultChannel.description, defaultChannel.category, defaultChannel.hubId, false, platformId, 'text', false]
+                );
+                await ds.query(
+                    'INSERT INTO anticeil_community_channels (id, name, description, category, hub_id, is_direct_message, platform_id, type, is_private) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING',
+                    [defaultVoiceChannel.id, defaultVoiceChannel.name, defaultVoiceChannel.description, defaultVoiceChannel.category, defaultVoiceChannel.hubId, false, platformId, 'voice', false]
                 );
                 await ds.query(
                     'INSERT INTO anticeil_community_members (id, hub_id, user_id, role, role_label, platform_id) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING',
@@ -3205,7 +3154,7 @@ async function setupCommunityApi(app) {
             }
         }
         memoryHubs.push(hub);
-        memoryChannels.push(defaultChannel);
+        memoryChannels.push(defaultChannel, defaultVoiceChannel);
         await recordAuditLog(ds, id, 'HUB_CREATED', req.principal?.name || 'Admin', name);
         if (app.io && isPublic) {
             app.io.emit('COMMUNITY_COLONY_DISCOVER_UPDATED', { colony: hub });
@@ -4031,6 +3980,162 @@ async function setupCommunityApi(app) {
         if (idx >= 0) memoryHubs.splice(idx, 1);
         if (app.io) app.io.emit('COMMUNITY_HUB_DELETED', { id });
         return reply.send({ success: true, id });
+    };
+
+    const getColonyMembersHandler = async (req, reply) => {
+        await ensureTables();
+        const ds = await getDb();
+        const hubId = req.params?.hubId || req.params?.id;
+        if (!hubId || hubId === 'anticeil') {
+            return reply.send([]);
+        }
+        if (ds && dbReady) {
+            try {
+                const rows = await ds.query(
+                    `SELECT
+                        m.user_id as id,
+                        m.role,
+                        m.role_label as "roleLabel",
+                        ui."firstName",
+                        ui."lastName",
+                        ui.email,
+                        ui."imageUrl" as avatar,
+                        u."platformRole"
+                     FROM anticeil_community_members m
+                     LEFT JOIN "user" u ON u.id = m.user_id
+                     LEFT JOIN "user_identity" ui ON u."identityId" = ui.id
+                     WHERE m.hub_id = $1
+                     ORDER BY CASE WHEN m.role = 'owner' THEN 1 WHEN m.role = 'admin' THEN 2 ELSE 3 END ASC`,
+                    [hubId]
+                );
+                return reply.send((rows || []).map(r => {
+                    const name = `${r.firstName || ''} ${r.lastName || ''}`.trim() || r.email?.split('@')[0] || 'Pengguna Anticeil';
+                    return {
+                        id: r.id,
+                        name,
+                        email: r.email || '',
+                        avatar: r.avatar || null,
+                        username: r.email?.split('@')[0]?.toLowerCase().replace(/[^a-z0-9_]/g, '') || null,
+                        role: r.role || 'member',
+                        roleLabel: r.roleLabel || (r.role === 'owner' ? 'Pemilik' : r.role === 'admin' ? 'Admin' : undefined),
+                        platformRole: r.platformRole || undefined,
+                        status: 'online',
+                    };
+                }));
+            } catch (e) {
+                console.error('[getColonyMembersHandler] Error:', e);
+            }
+        }
+        return reply.send([]);
+    };
+
+    const joinColonyHandler = async (req, reply) => {
+        await ensureTables();
+        const ds = await getDb();
+        const platformId = await resolvePlatformId(req, ds);
+        const { colonyId, inviteCode, user: joinUser, userId: bodyUserId } = req.body || {};
+        const reqUserId = bodyUserId || joinUser?.id || getReqUserId(req);
+        if (!reqUserId || reqUserId === 'default-user') {
+            return reply.status(401).send({ error: 'Unauthorized' });
+        }
+
+        if (ds && dbReady) {
+            try {
+                const cleanCode = typeof inviteCode === 'string' ? inviteCode.trim().toLowerCase() : '';
+                let targetRows = [];
+                if (colonyId) {
+                    targetRows = await ds.query('SELECT * FROM anticeil_community_hubs WHERE id = $1 LIMIT 1', [colonyId]);
+                }
+                if ((!targetRows || targetRows.length === 0) && cleanCode) {
+                    targetRows = await ds.query(
+                        'SELECT * FROM anticeil_community_hubs WHERE LOWER(invite_code) = $1 OR LOWER(id) = $1 LIMIT 1',
+                        [cleanCode]
+                    );
+                }
+                if ((!targetRows || targetRows.length === 0) && cleanCode) {
+                    const invRows = await ds.query(
+                        'SELECT hub_id FROM anticeil_community_invites WHERE LOWER(code) = $1 LIMIT 1',
+                        [cleanCode]
+                    );
+                    if (invRows && invRows.length > 0) {
+                        targetRows = await ds.query('SELECT * FROM anticeil_community_hubs WHERE id = $1 LIMIT 1', [invRows[0].hub_id]);
+                    }
+                }
+                if (!targetRows || targetRows.length === 0) {
+                    return reply.status(404).send({ error: 'Colony atau kode undangan tidak ditemukan' });
+                }
+
+                const h = targetRows[0];
+                const isOwner = h.owner_id && h.owner_id === reqUserId;
+                await ds.query(
+                    'INSERT INTO anticeil_community_members (id, hub_id, user_id, role, role_label, platform_id) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING',
+                    [`${h.id}_${reqUserId}`, h.id, reqUserId, isOwner ? 'owner' : 'member', isOwner ? 'Pemilik' : null, platformId]
+                );
+                const countRows = await ds.query('SELECT COUNT(*)::int as cnt FROM anticeil_community_members WHERE hub_id = $1', [h.id]);
+                const membersCount = countRows?.[0]?.cnt || 1;
+                return reply.send({
+                    success: true,
+                    colony: {
+                        id: h.id,
+                        name: h.name,
+                        iconType: h.icon_type || 'code',
+                        initials: h.initials || (h.name || 'SV').slice(0, 2).toUpperCase(),
+                        description: h.description || '',
+                        inviteCode: h.invite_code,
+                        color: h.color || 'bg-indigo-600',
+                        iconUrl: h.icon_url || null,
+                        ownerId: h.owner_id || null,
+                        isPublic: h.is_public !== false,
+                        visibility: h.visibility || 'public',
+                        role: isOwner ? 'owner' : 'member',
+                        membersCount,
+                        onlineCount: membersCount,
+                    },
+                });
+            } catch (e) {
+                console.error('[joinColonyHandler] Error:', e);
+                return reply.status(500).send({ error: 'Gagal bergabung ke colony' });
+            }
+        }
+        return reply.status(404).send({ error: 'Colony tidak ditemukan' });
+    };
+
+    const resetAllColoniesHandler = async (_req, reply) => {
+        await ensureTables();
+        const ds = await getDb();
+        let dbRowsRemoved = 0;
+        if (ds && dbReady) {
+            try {
+                const tables = [
+                    "DELETE FROM anticeil_colony_apps WHERE hub_id != 'anticeil'",
+                    "DELETE FROM anticeil_assignments WHERE hub_id != 'anticeil'",
+                    "DELETE FROM anticeil_calendar_events WHERE hub_id != 'anticeil'",
+                    "DELETE FROM anticeil_community_messages WHERE channel_id IN (SELECT id FROM anticeil_community_channels WHERE hub_id != 'anticeil')",
+                    "DELETE FROM anticeil_community_channels WHERE hub_id != 'anticeil'",
+                    "DELETE FROM anticeil_community_members WHERE hub_id != 'anticeil'",
+                    "DELETE FROM anticeil_community_roles WHERE hub_id != 'anticeil'",
+                    "DELETE FROM anticeil_community_invites WHERE hub_id != 'anticeil'",
+                    "DELETE FROM anticeil_community_bans WHERE hub_id != 'anticeil'",
+                    "DELETE FROM anticeil_community_audit_log WHERE hub_id != 'anticeil'",
+                    "DELETE FROM anticeil_community_hubs WHERE id != 'anticeil'",
+                ];
+                for (const sql of tables) {
+                    const res = await ds.query(sql);
+                    if (Array.isArray(res) && typeof res[1] === 'number') dbRowsRemoved += res[1];
+                }
+            } catch (e) {
+                console.error('[resetAllColoniesHandler] Error:', e);
+                return reply.status(500).send({ error: 'Gagal menghapus database colony' });
+            }
+        }
+        const beforeMem = memoryHubs.length;
+        for (let i = memoryHubs.length - 1; i >= 0; i--) {
+            if (memoryHubs[i]?.id !== 'anticeil') memoryHubs.splice(i, 1);
+        }
+        for (let i = memoryChannels.length - 1; i >= 0; i--) {
+            if (memoryChannels[i]?.hubId !== 'anticeil') memoryChannels.splice(i, 1);
+        }
+        return reply.send({ success: true, memoryKeysRemoved: beforeMem - memoryHubs.length, dbRowsRemoved });
     };
 
     const leaveHubHandler = async (req, reply) => {
@@ -6936,6 +7041,9 @@ async function setupCommunityApi(app) {
         // ── 100% Unified Colony API Endpoints ─────────────────────────────────
         app.get(`${prefix}/colonies`, getHubsHandler);
         app.post(`${prefix}/colonies`, createHubHandler);
+        app.post(`${prefix}/colonies/join`, joinColonyHandler);
+        app.post(`${prefix}/colonies/reset-all`, resetAllColoniesHandler);
+        app.get(`${prefix}/colonies/:hubId/members`, getColonyMembersHandler);
         app.put(`${prefix}/colonies/:id`, updateHubHandler);
         app.delete(`${prefix}/colonies/:id`, deleteHubHandler);
         app.post(`${prefix}/colonies/:id/leave`, leaveHubHandler);
@@ -7526,6 +7634,9 @@ async function setupCommunityApi(app) {
     app.post('/v1/messages/:id/pin', togglePinHandler);
     app.get('/v1/colonies/discover', getDiscoverColoniesHandler);
     app.get('/v1/hubs/discover', getDiscoverColoniesHandler);
+    app.post('/v1/colonies/join', joinColonyHandler);
+    app.post('/v1/colonies/reset-all', resetAllColoniesHandler);
+    app.get('/v1/colonies/:hubId/members', getColonyMembersHandler);
     app.post('/v1/colonies/:hubId/template', createOrSyncTemplateHandler);
     app.delete('/v1/colonies/:hubId/template', deleteTemplateHandler);
     app.post('/v1/hubs/:hubId/template', createOrSyncTemplateHandler);
