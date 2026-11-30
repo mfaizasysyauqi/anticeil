@@ -6259,6 +6259,42 @@ async function setupCommunityApi(app) {
         return reply.send({ success: false });
     };
 
+    const getMyColonyWebhooksHandler = async (req, reply) => {
+        const ds = await getDb();
+        const currentUserId = getReqUserId(req);
+        if (!ds || !currentUserId || currentUserId === 'default-user') {
+            return reply.send([]);
+        }
+        try {
+            const rows = await ds.query(`
+                SELECT w.*, c.name AS channel_name, h.name AS colony_name, h.icon_url AS colony_icon
+                FROM anticeil_colony_webhooks w
+                LEFT JOIN anticeil_community_channels c ON c.id = w.channel_id
+                LEFT JOIN anticeil_community_hubs h ON h.id = w.colony_id
+                WHERE w.created_by = $1
+                ORDER BY w.created_at DESC
+            `, [currentUserId]);
+
+            const webhooks = (rows || []).map(r => ({
+                id: r.id,
+                colonyId: r.colony_id,
+                colonyName: r.colony_name || 'Colony',
+                colonyIcon: r.colony_icon || null,
+                channelId: r.channel_id,
+                channelName: r.channel_name || 'general',
+                name: r.name,
+                avatarUrl: r.avatar_url,
+                token: r.token,
+                url: `/api/v1/webhooks/${r.id}/${r.token}`,
+                createdAt: r.created_at
+            }));
+            return reply.send(webhooks);
+        } catch (e) {
+            app.log.error({ e }, '[Colony Webhook] Error fetching user webhooks');
+            return reply.send([]);
+        }
+    };
+
     const publicWebhookIngestHandler = async (req, reply) => {
         const ds = await getDb();
         const { webhookId, token } = req.params || {};
@@ -7712,6 +7748,8 @@ async function setupCommunityApi(app) {
         app.post(`${dp}/v1/community/apps`, createCommunityAppHandler);
         app.put(`${dp}/v1/community/apps/:id`, updateCommunityAppHandler);
         app.delete(`${dp}/v1/community/apps/:id`, deleteCommunityAppHandler);
+        app.get(`${dp}/v1/community/my-webhooks`, getMyColonyWebhooksHandler);
+        app.get(`${dp}/v1/webhooks/mine`, getMyColonyWebhooksHandler);
 
         app.get(`${dp}/v1/community/connectors`, getConnectorsHandler);
         app.post(`${dp}/v1/community/connectors`, createConnectorHandler);
