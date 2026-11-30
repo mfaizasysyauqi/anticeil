@@ -1706,6 +1706,45 @@ async function setupCommunityApi(app) {
         return { success: true, id, channelId };
     };
 
+    const clearDmHistoryHandler = async (req, reply) => {
+        await ensureTables();
+        const { channelId } = req.params || {};
+        const peerId = req.query?.peerId ? String(req.query.peerId) : '';
+        const userId = getReqUserId(req);
+        if (!channelId || !String(channelId).startsWith('dm-')) {
+            return reply.status(400).send({ message: 'Hanya riwayat DM yang dapat dihapus dari endpoint ini.' });
+        }
+        if (!userId || userId === 'default-user') {
+            return reply.status(401).send({ message: 'Unauthorized' });
+        }
+        const candidateIds = new Set([String(channelId)]);
+        if (peerId) {
+            const sorted = [String(userId), peerId].sort();
+            candidateIds.add(`dm-${sorted[0]}-${sorted[1]}`);
+            candidateIds.add(`dm-${userId}-${peerId}`);
+            candidateIds.add(`dm-${peerId}-${userId}`);
+            candidateIds.add(`dm-${peerId}`);
+        }
+        const idsArr = Array.from(candidateIds);
+        const ds = await getDb();
+        if (ds && dbReady) {
+            try {
+                await ds.query('DELETE FROM anticeil_community_messages WHERE channel_id = ANY($1)', [idsArr]);
+            } catch (e) {
+                app.log.error({ e }, '[clearDmHistoryHandler] Error clearing DM history');
+            }
+        }
+        for (const chId of idsArr) {
+            if (memoryMessages[chId]) {
+                delete memoryMessages[chId];
+            }
+        }
+        if (app.io) {
+            app.io.emit('COMMUNITY_DM_HISTORY_CLEARED', { channelId: String(channelId), candidateIds: idsArr, clearedBy: userId });
+        }
+        return reply.send({ success: true, channelId, clearedIds: idsArr });
+    };
+
     const toggleReactionHandler = async (req) => {
         await ensureTables();
         const { id } = req.params;
@@ -7285,6 +7324,7 @@ async function setupCommunityApi(app) {
         // Messages
         app.get(`${prefix}/channels/:channelId/messages`, getMessagesHandler);
         app.post(`${prefix}/channels/:channelId/messages`, createMessageHandler);
+        app.delete(`${prefix}/channels/:channelId/messages`, clearDmHistoryHandler);
         app.post(`${prefix}/channels/:channelId/read`, markChannelReadHandler);
         app.delete(`${prefix}/messages/:id`, deleteMessageHandler);
         app.post(`${prefix}/messages/:id/reactions`, toggleReactionHandler);
