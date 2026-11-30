@@ -768,6 +768,13 @@ async function setupCommunityApi(app) {
                     );
                     CREATE INDEX IF NOT EXISTS idx_colony_webhooks ON anticeil_colony_webhooks(colony_id);
 
+                    CREATE TABLE IF NOT EXISTS anticeil_dm_clears (
+                        channel_id VARCHAR(255) NOT NULL,
+                        user_id VARCHAR(128) NOT NULL,
+                        cleared_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (channel_id, user_id)
+                    );
+
                     CREATE TABLE IF NOT EXISTS anticeil_colony_templates (
                         code VARCHAR(64) PRIMARY KEY,
                         hub_id VARCHAR(128) NOT NULL,
@@ -1459,13 +1466,29 @@ async function setupCommunityApi(app) {
     const getMessagesHandler = async (req) => {
         await ensureTables();
         const { channelId } = req.params;
+        const reqUserId = getReqUserId(req);
         const ds = await getDb();
         if (ds && dbReady) {
             try {
-                const rows = await ds.query(
-                    'SELECT * FROM anticeil_community_messages WHERE channel_id = $1 ORDER BY created_at ASC LIMIT 200',
-                    [channelId]
-                );
+                let clearedAfter = null;
+                if (String(channelId).startsWith('dm-') && reqUserId && reqUserId !== 'default-user') {
+                    const clr = await ds.query(
+                        'SELECT MAX(cleared_at) AS cleared_at FROM anticeil_dm_clears WHERE channel_id = $1 AND user_id = $2',
+                        [channelId, reqUserId]
+                    );
+                    if (clr && clr[0] && clr[0].cleared_at) {
+                        clearedAfter = clr[0].cleared_at;
+                    }
+                }
+                const rows = clearedAfter
+                    ? await ds.query(
+                        'SELECT * FROM anticeil_community_messages WHERE channel_id = $1 AND created_at > $2 ORDER BY created_at ASC LIMIT 200',
+                        [channelId, clearedAfter]
+                    )
+                    : await ds.query(
+                        'SELECT * FROM anticeil_community_messages WHERE channel_id = $1 ORDER BY created_at ASC LIMIT 200',
+                        [channelId]
+                    );
                 return (rows || []).map(r => ({
                     id: r.id,
                     channelId: r.channel_id,
@@ -1724,25 +1747,57 @@ async function setupCommunityApi(app) {
             candidateIds.add(`dm-${userId}-${peerId}`);
             candidateIds.add(`dm-${peerId}-${userId}`);
             candidateIds.add(`dm-${peerId}`);
+            candidateIds.add(`dm-${userId}`);
         }
         const idsArr = Array.from(candidateIds);
         const ds = await getDb();
+        let permanentlyDeleted = false;
         if (ds && dbReady) {
             try {
-                await ds.query('DELETE FROM anticeil_community_messages WHERE channel_id = ANY($1)', [idsArr]);
+                for (const chId of idsArr) {
+                    await ds.query(
+                        `INSERT INTO anticeil_dm_clears (channel_id, user_id, cleared_at)
+                         VALUES ($1, $2, NOW())
+                         ON CONFLICT (channel_id, user_id)
+                         DO UPDATE SET cleared_at = NOW()`,
+                        [chId, String(userId)]
+                    );
+                }
+                if (peerId) {
+                    const clearCheck = await ds.query(
+                        `SELECT
+                            MAX(CASE WHEN user_id = $2 THEN cleared_at END) AS my_cleared,
+                            MAX(CASE WHEN user_id = $3 THEN cleared_at END) AS peer_cleared
+                         FROM anticeil_dm_clears
+                         WHERE channel_id = ANY($1) AND user_id IN ($2, $3)`,
+                        [idsArr, String(userId), peerId]
+                    );
+                    const myCleared = clearCheck?.[0]?.my_cleared;
+                    const peerCleared = clearCheck?.[0]?.peer_cleared;
+                    if (myCleared && peerCleared) {
+                        const cutoff = new Date(myCleared) < new Date(peerCleared) ? myCleared : peerCleared;
+                        await ds.query(
+                            'DELETE FROM anticeil_community_messages WHERE channel_id = ANY($1) AND created_at <= $2',
+                            [idsArr, cutoff]
+                        );
+                        permanentlyDeleted = true;
+                    }
+                }
             } catch (e) {
                 app.log.error({ e }, '[clearDmHistoryHandler] Error clearing DM history');
             }
         }
-        for (const chId of idsArr) {
-            if (memoryMessages[chId]) {
-                delete memoryMessages[chId];
+        if (permanentlyDeleted) {
+            for (const chId of idsArr) {
+                if (memoryMessages[chId]) {
+                    delete memoryMessages[chId];
+                }
             }
         }
         if (app.io) {
             app.io.emit('COMMUNITY_DM_HISTORY_CLEARED', { channelId: String(channelId), candidateIds: idsArr, clearedBy: userId });
         }
-        return reply.send({ success: true, channelId, clearedIds: idsArr });
+        return reply.send({ success: true, channelId, clearedIds: idsArr, permanentlyDeleted });
     };
 
     const toggleReactionHandler = async (req) => {
