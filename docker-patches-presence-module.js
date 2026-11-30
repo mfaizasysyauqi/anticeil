@@ -4999,7 +4999,7 @@ async function setupCommunityApi(app) {
         try {
             const pattern = `%${clean}%`;
             const rows = await ds.query(`
-                SELECT DISTINCT ON (u.id)
+                SELECT DISTINCT ON (COALESCE(NULLIF(LOWER(ui.email), ''), u.id))
                     u.id,
                     ui."firstName",
                     ui."lastName",
@@ -5016,7 +5016,7 @@ async function setupCommunityApi(app) {
                    OR LOWER(ui."firstName") LIKE $2
                    OR LOWER(ui."lastName") LIKE $2
                    OR LOWER(TRIM(CONCAT(COALESCE(ui."firstName", ''), ' ', COALESCE(ui."lastName", '')))) LIKE $2
-                ORDER BY u.id
+                ORDER BY COALESCE(NULLIF(LOWER(ui.email), ''), u.id), p.avatar_url NULLS LAST, u.id
                 LIMIT 50
             `, [rawQuery, pattern]);
             const results = (rows || []).map((u) => {
