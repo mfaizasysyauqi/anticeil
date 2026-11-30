@@ -5391,6 +5391,37 @@ async function setupCommunityApi(app) {
         return reply.send({ success: true, friendId });
     };
 
+    const getMutualColoniesHandler = async (req, reply) => {
+        await ensureTables();
+        const currentUserId = req.query?.userId || getReqUserId(req);
+        const { targetUserId } = req.params || {};
+        if (!currentUserId || currentUserId === 'default-user' || !targetUserId) {
+            return reply.send([]);
+        }
+        const ds = await getDb();
+        if (!ds || !dbReady) return reply.send([]);
+        try {
+            const rows = await ds.query(`
+                SELECT DISTINCT
+                    h.id,
+                    h.name,
+                    h.initials,
+                    h.icon_url AS "iconUrl",
+                    h.icon_type AS "iconType",
+                    (SELECT COUNT(DISTINCT mc.user_id)::int FROM anticeil_community_members mc WHERE mc.hub_id = h.id) AS "membersCount"
+                FROM anticeil_community_hubs h
+                INNER JOIN anticeil_community_members m1 ON m1.hub_id = h.id AND m1.user_id = $1
+                INNER JOIN anticeil_community_members m2 ON m2.hub_id = h.id AND m2.user_id = $2
+                WHERE h.id != 'anticeil'
+                ORDER BY h.name ASC
+            `, [String(currentUserId), String(targetUserId)]);
+            return reply.send(rows || []);
+        } catch (e) {
+            app.log.error({ e }, '[getMutualColoniesHandler] Error');
+            return reply.send([]);
+        }
+    };
+
     // ── BLOCK / UNBLOCK HANDLERS ──
     const getBlockedUsersHandler = async (req, reply) => {
         await ensureTables();
@@ -7882,6 +7913,7 @@ async function setupCommunityApi(app) {
         app.delete(`${dp}/v1/community/apps/:id`, deleteCommunityAppHandler);
         app.get(`${dp}/v1/community/my-webhooks`, getMyColonyWebhooksHandler);
         app.get(`${dp}/v1/webhooks/mine`, getMyColonyWebhooksHandler);
+        app.get(`${dp}/v1/community/users/:targetUserId/mutual-colonies`, getMutualColoniesHandler);
 
         app.get(`${dp}/v1/community/connectors`, getConnectorsHandler);
         app.post(`${dp}/v1/community/connectors`, createConnectorHandler);
