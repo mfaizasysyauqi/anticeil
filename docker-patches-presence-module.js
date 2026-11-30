@@ -4532,7 +4532,26 @@ async function setupCommunityApi(app) {
                     WHERE hub_id = $5 AND id = $6
                 `, [name || null, color || null, permsJson, position !== undefined && position !== null ? position : null, hubId, roleId]);
 
-                const rows = await ds.query('SELECT * FROM anticeil_community_roles WHERE hub_id = $1 AND id = $2', [hubId, roleId]);
+                let rows = await ds.query('SELECT * FROM anticeil_community_roles WHERE hub_id = $1 AND id = $2', [hubId, roleId]);
+                if (!rows || rows.length === 0) {
+                    await ds.query(`
+                        INSERT INTO anticeil_community_roles (id, hub_id, name, color, permissions, position)
+                        VALUES ($1, $2, $3, $4, $5, $6)
+                        ON CONFLICT (id) DO UPDATE
+                        SET name = COALESCE(EXCLUDED.name, anticeil_community_roles.name),
+                            color = COALESCE(EXCLUDED.color, anticeil_community_roles.color),
+                            permissions = COALESCE(EXCLUDED.permissions, anticeil_community_roles.permissions),
+                            position = COALESCE(EXCLUDED.position, anticeil_community_roles.position)
+                    `, [
+                        roleId,
+                        hubId,
+                        name || (roleId === 'everyone' ? '@everyone' : 'Role'),
+                        color || '#6366f1',
+                        permsJson || JSON.stringify(['SEND_MESSAGES']),
+                        position !== undefined && position !== null ? position : 0
+                    ]);
+                    rows = await ds.query('SELECT * FROM anticeil_community_roles WHERE hub_id = $1 AND id = $2', [hubId, roleId]);
+                }
                 if (rows && rows.length > 0) {
                     const r = rows[0];
                     let parsedPerms = ['SEND_MESSAGES'];

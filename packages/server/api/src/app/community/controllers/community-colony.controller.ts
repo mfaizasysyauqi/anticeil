@@ -1408,7 +1408,10 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
     const body = (req.body as any) || {};
     const key = `colony_roles_${colonyId}`;
     const roles = await communityService.get<any[]>(key, []);
-    const updated = roles.map((r) => (r.id === roleId ? { ...r, ...body } : r));
+    const exists = roles.some((r) => r.id === roleId);
+    const updated = exists
+      ? roles.map((r) => (r.id === roleId ? { ...r, ...body } : r))
+      : [...roles, { id: roleId, colonyId, name: body.name || 'Role', color: body.color || '#6366f1', permissions: body.permissions || ['SEND_MESSAGES'], position: body.position || roles.length + 1 }];
     await communityService.set(key, updated);
     return updated.find((r) => r.id === roleId) || { id: roleId, ...body };
   });
