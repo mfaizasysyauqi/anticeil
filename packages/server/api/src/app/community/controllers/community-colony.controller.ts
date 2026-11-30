@@ -991,6 +991,23 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
     return newMessage;
   });
 
+  app.patch('/colony/messages/:messageId', {
+    config: { security: securityAccess.public() },
+  }, async (req) => {
+    const { messageId } = (req.params as any) || {};
+    const { content, channelId } = (req.body as any) || {};
+    const editedAt = new Date().toISOString();
+    if (channelId && typeof content === 'string') {
+      const key = `colony_messages_${channelId}`;
+      const messages = await communityService.get<any[]>(key, []);
+      const updated = messages.map((m) =>
+        m.id === messageId ? { ...m, content, editedAt } : m,
+      );
+      await communityService.set(key, updated);
+    }
+    return { success: true, id: messageId, content, editedAt };
+  });
+
   app.delete('/colony/messages/:messageId', {
     config: { security: securityAccess.public() },
   }, async (req) => {
