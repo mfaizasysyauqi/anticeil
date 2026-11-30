@@ -5314,11 +5314,41 @@ async function setupCommunityApi(app) {
 
                 // Check if friend request already exists
                 const existingReqs = await ds.query(
-                    'SELECT 1 FROM anticeil_friend_requests WHERE (sender_id = ANY($1) AND receiver_id = ANY($2)) OR (sender_id = ANY($2) AND receiver_id = ANY($1))',
+                    'SELECT id, sender_id, receiver_id FROM anticeil_friend_requests WHERE (sender_id = ANY($1) AND receiver_id = ANY($2)) OR (sender_id = ANY($2) AND receiver_id = ANY($1))',
                     [senderIds, receiverIds]
                 );
                 if (existingReqs && existingReqs.length > 0) {
-                    return reply.status(400).send({ message: 'Permintaan pertemanan sudah ada di antara kalian' });
+                    const reverseReq = existingReqs.find((r) => receiverIds.includes(r.sender_id) && senderIds.includes(r.receiver_id));
+                    if (reverseReq) {
+                        const fId1 = `friend_${Date.now()}_1`;
+                        const fId2 = `friend_${Date.now()}_2`;
+                        const otherName = resolvedReceiverName;
+                        const otherUsername = receiver?.username || targetUsername || 'user';
+                        const otherAvatar = receiver?.avatar || null;
+                        const otherEmail = receiver?.email || null;
+                        await ds.query(
+                            'INSERT INTO anticeil_friends (id, user_id, friend_id, friend_name, friend_username, friend_avatar, friend_email, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (user_id, friend_id) DO UPDATE SET friend_name = $4, friend_username = $5, friend_avatar = $6',
+                            [fId1, userId, resolvedReceiverId, otherName, otherUsername, otherAvatar, otherEmail, 'accepted']
+                        );
+                        await ds.query(
+                            'INSERT INTO anticeil_friends (id, user_id, friend_id, friend_name, friend_username, friend_avatar, friend_email, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (user_id, friend_id) DO UPDATE SET friend_name = $4, friend_username = $5, friend_avatar = $6',
+                            [fId2, resolvedReceiverId, userId, senderName, senderUsername, senderAvatar, sender?.email || null, 'accepted']
+                        );
+                        await ds.query(
+                            'DELETE FROM anticeil_friend_requests WHERE (sender_id = ANY($1) AND receiver_id = ANY($2)) OR (sender_id = ANY($2) AND receiver_id = ANY($1))',
+                            [senderIds, receiverIds]
+                        );
+                        if (app.io) {
+                            app.io.emit('COMMUNITY_FRIEND_REQUEST_ACCEPTED', {
+                                userId,
+                                friendId: resolvedReceiverId,
+                                userIds: senderIds,
+                                friendIds: receiverIds,
+                            });
+                        }
+                        return reply.send({ success: true, autoAccepted: true, friendId: resolvedReceiverId, message: `Sekarang berteman dengan ${resolvedReceiverName}` });
+                    }
+                    return reply.status(400).send({ message: 'Permintaan pertemanan sudah dikirim sebelumnya' });
                 }
 
                 await ds.query(
