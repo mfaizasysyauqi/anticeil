@@ -7590,13 +7590,25 @@ async function setupCommunityApi(app) {
         return reply.send({ success: true, backupCodes });
     };
 
-    const getConnectionsHandler = async (req, reply) => {
+    async function loadUserConnectors(userId) {
+        const key = `community_connectors_${userId}`;
+        const list = await kvGet(key, null);
+        if (Array.isArray(list)) return list;
+        const legacy = await kvGet(`community_connections_${userId}`, []);
+        if (Array.isArray(legacy) && legacy.length > 0) {
+            await kvSet(key, legacy);
+            return legacy;
+        }
+        return [];
+    }
+
+    const getConnectorsHandler = async (req, reply) => {
         const userId = getReqUserId(req);
         if (!userId || userId === 'default-user') return reply.send([]);
-        const list = await kvGet(`community_connections_${userId}`, []);
+        const list = await loadUserConnectors(userId);
         return reply.send(Array.isArray(list) ? list : []);
     };
-    const createConnectionHandler = async (req, reply) => {
+    const createConnectorHandler = async (req, reply) => {
         const userId = getReqUserId(req);
         if (!userId || userId === 'default-user') {
             return reply.status(401).send({ message: 'Silakan masuk terlebih dahulu.' });
@@ -7648,8 +7660,8 @@ async function setupCommunityApi(app) {
             return reply.status(400).send({ message: 'Hanya platform terverifikasi (GitHub & Bluesky) yang didukung saat ini.' });
         }
 
-        const key = `community_connections_${userId}`;
-        const list = await kvGet(key, []);
+        const key = `community_connectors_${userId}`;
+        const list = await loadUserConnectors(userId);
         const newConn = {
             id: `conn_${platformId}_${Date.now()}`,
             ...verifiedConn,
@@ -7667,23 +7679,23 @@ async function setupCommunityApi(app) {
         await kvSet(key, updated);
         return reply.send(newConn);
     };
-    const updateConnectionHandler = async (req, reply) => {
+    const updateConnectorHandler = async (req, reply) => {
         const userId = getReqUserId(req);
         if (!userId || userId === 'default-user') return reply.status(401).send({ message: 'Silakan masuk terlebih dahulu.' });
         const { id } = req.params || {};
-        const key = `community_connections_${userId}`;
-        const list = await kvGet(key, []);
+        const key = `community_connectors_${userId}`;
+        const list = await loadUserConnectors(userId);
         const body = req.body || {};
         const updated = (Array.isArray(list) ? list : []).map(c => (c.id === id ? { ...c, ...body } : c));
         await kvSet(key, updated);
         return reply.send({ success: true, connection: updated.find(c => c.id === id) || null });
     };
-    const deleteConnectionHandler = async (req, reply) => {
+    const deleteConnectorHandler = async (req, reply) => {
         const userId = getReqUserId(req);
         if (!userId || userId === 'default-user') return reply.status(401).send({ message: 'Silakan masuk terlebih dahulu.' });
         const { id } = req.params || {};
-        const key = `community_connections_${userId}`;
-        const list = await kvGet(key, []);
+        const key = `community_connectors_${userId}`;
+        const list = await loadUserConnectors(userId);
         await kvSet(key, (Array.isArray(list) ? list : []).filter(c => c.id !== id));
         return reply.send({ success: true });
     };
@@ -7701,10 +7713,15 @@ async function setupCommunityApi(app) {
         app.put(`${dp}/v1/community/apps/:id`, updateCommunityAppHandler);
         app.delete(`${dp}/v1/community/apps/:id`, deleteCommunityAppHandler);
 
-        app.get(`${dp}/v1/community/connections`, getConnectionsHandler);
-        app.post(`${dp}/v1/community/connections`, createConnectionHandler);
-        app.put(`${dp}/v1/community/connections/:id`, updateConnectionHandler);
-        app.delete(`${dp}/v1/community/connections/:id`, deleteConnectionHandler);
+        app.get(`${dp}/v1/community/connectors`, getConnectorsHandler);
+        app.post(`${dp}/v1/community/connectors`, createConnectorHandler);
+        app.put(`${dp}/v1/community/connectors/:id`, updateConnectorHandler);
+        app.delete(`${dp}/v1/community/connectors/:id`, deleteConnectorHandler);
+
+        app.get(`${dp}/v1/community/connections`, getConnectorsHandler);
+        app.post(`${dp}/v1/community/connections`, createConnectorHandler);
+        app.put(`${dp}/v1/community/connections/:id`, updateConnectorHandler);
+        app.delete(`${dp}/v1/community/connections/:id`, deleteConnectorHandler);
 
         app.get(`${dp}/v1/ai-command-center/sessions`, getAiSessionsHandler);
         app.post(`${dp}/v1/ai-command-center/sessions`, createAiSessionHandler);
