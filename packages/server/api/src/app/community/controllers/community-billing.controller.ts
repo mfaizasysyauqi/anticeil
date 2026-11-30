@@ -3,6 +3,13 @@ import { securityAccess } from '../../core/security/authorization/fastify-securi
 import { authenticateOrThrow } from '../../core/security/v2/authn/authenticate';
 import { communityService } from '../community.service';
 import { midtransService } from '../../billing/midtrans.service';
+import {
+  COLONY_RETENTION_DAYS,
+  DOWNGRADE_GRACE_DAYS,
+  FREE_DM_RETENTION_DAYS,
+  normalizeSubscriptionState,
+  runMediaRetentionCleanup,
+} from '../media-retention.service';
 
 export const communityBillingController: FastifyPluginAsyncZod = async (app) => {
   // ── Billing, Subscriptions, & Gifts Endpoints ──
@@ -45,29 +52,41 @@ export const communityBillingController: FastifyPluginAsyncZod = async (app) => 
   app.get('/billing/subscriptions', {
     config: { security: securityAccess.public() },
   }, async () => {
-    return communityService.get('user_subscription', {
+    const raw = await communityService.get('user_subscription', {
       planId: 'free',
       planName: 'Anticeil Free Tier',
       status: 'none',
       boostSlots: 0,
       perks: ['Akses chat standar', 'Upload file hingga 25MB'],
     });
+    const norm = normalizeSubscriptionState(raw);
+    if (norm.changed && norm.sub) {
+      await communityService.set('user_subscription', norm.sub);
+    }
+    return norm.sub || raw;
   });
 
   app.post('/billing/subscriptions', {
     config: { security: securityAccess.public() },
   }, async (req) => {
-    return communityService.set('user_subscription', req.body);
+    const body = (req.body as any) || {};
+    const nextSub = {
+      ...body,
+      ...(body.status === 'active' && body.planId !== 'free' ? { planEndedAt: null } : {}),
+    };
+    return communityService.set('user_subscription', nextSub);
   });
 
   app.post('/billing/subscriptions/cancel', {
     config: { security: securityAccess.public() },
   }, async () => {
+    const prev = await communityService.get<any>('user_subscription', null);
     const sub = {
       planId: 'free',
       planName: 'Anticeil Free Tier',
       status: 'none',
       boostSlots: 0,
+      planEndedAt: prev?.planEndedAt || new Date().toISOString(),
       perks: ['Akses chat standar', 'Upload file hingga 25MB'],
     };
     return communityService.set('user_subscription', sub);
@@ -334,6 +353,7 @@ export const communityBillingController: FastifyPluginAsyncZod = async (app) => 
           status: 'active',
           boostSlots: orderMeta.planKey === 'enterprise' ? 10 : 2,
           currentPeriodEnd: new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString(),
+          planEndedAt: null,
           perks: ['Badge Eksklusif', 'Upload hingga 500MB', 'Resolusi Video HD'],
         };
         await communityService.set('user_subscription', sub);
@@ -358,5 +378,36 @@ export const communityBillingController: FastifyPluginAsyncZod = async (app) => 
       success: true,
       message: 'Pembayaran Midtrans berhasil!',
     };
+  });
+
+  // ── Media Storage Retention Policy & Daily Cleanup Trigger ──
+  app.get('/community/retention/policy', {
+    config: { security: securityAccess.public() },
+  }, async () => {
+    const rawSub = await communityService.get<any>('user_subscription', null);
+    const norm = normalizeSubscriptionState(rawSub);
+    return {
+      dm: {
+        freeRetentionDays: FREE_DM_RETENTION_DAYS,
+        downgradeGraceDays: DOWNGRADE_GRACE_DAYS,
+        activePlanHold: norm.paidActive,
+        planId: norm.sub?.planId || 'free',
+        planEndedAt: norm.sub?.planEndedAt || null,
+      },
+      colony: {
+        level0Days: COLONY_RETENTION_DAYS[0],
+        level1Days: COLONY_RETENTION_DAYS[1],
+        level2Days: COLONY_RETENTION_DAYS[2],
+        level3Hold: 'paused_while_active',
+        downgradeGraceDays: DOWNGRADE_GRACE_DAYS,
+      },
+    };
+  });
+
+  app.post('/community/retention/cleanup', {
+    config: { security: securityAccess.public() },
+  }, async () => {
+    const result = await runMediaRetentionCleanup(app.log);
+    return { success: true, ...result };
   });
 };

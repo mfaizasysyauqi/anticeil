@@ -130,4 +130,27 @@ export const communityService = {
 
     return { memoryKeysRemoved, dbRowsRemoved };
   },
+
+  listKeysByPrefix: async (prefix: string): Promise<string[]> => {
+    const keys = new Set<string>();
+    for (const key of inMemoryStore.keys()) {
+      if (key.startsWith(prefix)) {
+        keys.add(key);
+      }
+    }
+    try {
+      const dbKeys = await storeEntryService.listKeysByPrefix({
+        projectId: COMMUNITY_PROJECT_ID,
+        prefix: `comm_${prefix}`,
+      });
+      for (const dbKey of dbKeys) {
+        if (dbKey.startsWith('comm_')) {
+          keys.add(dbKey.slice('comm_'.length));
+        }
+      }
+    } catch {
+      // If DB is offline, fallback to in-memory keys
+    }
+    return Array.from(keys);
+  },
 };

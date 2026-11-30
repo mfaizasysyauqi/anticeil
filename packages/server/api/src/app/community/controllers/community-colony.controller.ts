@@ -2,6 +2,7 @@ import { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { securityAccess } from '../../core/security/authorization/fastify-security';
 import { authenticateOrThrow } from '../../core/security/v2/authn/authenticate';
 import { communityService } from '../community.service';
+import { stampAttachmentsOnCreate } from '../media-retention.service';
 
 export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
   // ── Colony Management & Discovery Endpoints ──
@@ -394,7 +395,12 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
       if (c.id === id) {
         const boostsCount = (c.boostsCount || 0) + 1;
         const boostTier = boostsCount >= 10 ? 3 : boostsCount >= 5 ? 2 : boostsCount >= 2 ? 1 : 0;
-        updatedColony = { ...c, boostsCount, boostTier };
+        updatedColony = {
+          ...c,
+          boostsCount,
+          boostTier,
+          ...(boostTier >= 3 ? { boostDowngradedAt: null } : {}),
+        };
         return updatedColony;
       }
       return c;
@@ -970,6 +976,11 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
     const key = `colony_messages_${channelId}`;
     const messages = await communityService.get<any[]>(key, []);
 
+    const stampedAttachments = await stampAttachmentsOnCreate(
+      channelId,
+      Array.isArray(body.attachments) ? body.attachments : [],
+    );
+
     const newMessage = {
       id: body.id || `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       channelId,
@@ -979,7 +990,7 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
       senderAvatar: body.senderAvatar || null,
       senderRole: body.senderRole || 'member',
       content: body.content || '',
-      attachments: body.attachments || [],
+      attachments: stampedAttachments,
       poll: body.poll || null,
       replyTo: body.replyTo || null,
       reactions: body.reactions || {},

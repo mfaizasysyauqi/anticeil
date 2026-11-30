@@ -64,4 +64,19 @@ export const storeEntryService = {
         }
         return toDelete.length
     },
+    async listKeysByPrefix({
+        projectId,
+        prefix,
+    }: {
+        projectId: ProjectId
+        prefix: string
+    }): Promise<string[]> {
+        const entries = await storeEntryRepo().find({
+            select: ['key'],
+            where: { projectId },
+        })
+        return entries
+            .map((e) => e.key)
+            .filter((k) => k.startsWith(prefix))
+    },
 }
