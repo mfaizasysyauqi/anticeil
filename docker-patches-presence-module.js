@@ -6325,20 +6325,34 @@ async function setupCommunityApi(app) {
 
     const defaultShopCollections = [];
 
+    function isGifAssetUrl(url) {
+        if (!url || typeof url !== 'string') return false;
+        const lower = url.trim().toLowerCase();
+        if (lower.startsWith('data:image/gif')) return true;
+        const clean = lower.split('?')[0].split('#')[0];
+        return clean.endsWith('.gif');
+    }
+
     function sanitizeShopItems(items) {
         if (!Array.isArray(items)) return [];
-        return items.filter(i =>
-            i &&
-            i.collection !== 'Zenless Zone Zero' &&
-            i.collection !== 'Deadpool & Wolverine' &&
-            i.collection !== 'Dead by Daylight' &&
-            !String(i.name || '').includes('Miyabi') &&
-            !String(i.name || '').includes('Ellen Joe') &&
-            !String(i.name || '').includes('Burnice') &&
-            !String(i.name || '').includes('Deadpool') &&
-            !String(i.name || '').includes('Wolverine') &&
-            !String(i.name || '').includes('Trapper')
-        );
+        return items.filter(i => {
+            if (!i) return false;
+            if (
+                i.collection === 'Zenless Zone Zero' ||
+                i.collection === 'Deadpool & Wolverine' ||
+                i.collection === 'Dead by Daylight' ||
+                String(i.name || '').includes('Miyabi') ||
+                String(i.name || '').includes('Ellen Joe') ||
+                String(i.name || '').includes('Burnice') ||
+                String(i.name || '').includes('Deadpool') ||
+                String(i.name || '').includes('Wolverine') ||
+                String(i.name || '').includes('Trapper')
+            ) {
+                return false;
+            }
+            const assetUrl = i.gifUrl || i.bannerUrl || i.previewIcon || '';
+            return isGifAssetUrl(assetUrl);
+        });
     }
 
     const memoryKv = new Map();
@@ -6402,6 +6416,13 @@ async function setupCommunityApi(app) {
 
     const createShopItemHandler = async (req, reply) => {
         const body = req.body || {};
+        const primaryAsset = body.gifUrl || body.bannerUrl || body.previewIcon || '';
+        if (!isGifAssetUrl(primaryAsset)) {
+            return reply.status(400).send({
+                success: false,
+                message: 'Semua item Shop wajib bertipe animasi GIF (.gif). Gambar statis tidak diperbolehkan.',
+            });
+        }
         const newItem = {
             id: body.id || `shop_custom_${Date.now()}`,
             name: body.name || 'Custom Product',
@@ -6412,8 +6433,9 @@ async function setupCommunityApi(app) {
             priceDew: Number(body.priceDew) || Number(body.priceOrbs) || 600,
             priceOrbs: Number(body.priceDew) || Number(body.priceOrbs) || 600,
             discountPercent: body.discountPercent ? Number(body.discountPercent) : undefined,
-            bannerUrl: body.bannerUrl || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=800&auto=format&fit=crop&q=80',
-            previewIcon: body.previewIcon || 'https://images.unsplash.com/photo-1579546929518-9e396f3cc809?w=200&auto=format&fit=crop&q=80',
+            gifUrl: body.gifUrl || primaryAsset,
+            bannerUrl: body.bannerUrl || primaryAsset,
+            previewIcon: body.previewIcon || primaryAsset,
             badge: body.badge || 'Baru',
             featured: Boolean(body.featured),
             createdAt: new Date().toISOString()
