@@ -775,6 +775,13 @@ async function setupCommunityApi(app) {
                         PRIMARY KEY (channel_id, user_id)
                     );
 
+                    CREATE TABLE IF NOT EXISTS anticeil_message_hides (
+                        message_id VARCHAR(128) NOT NULL,
+                        user_id VARCHAR(128) NOT NULL,
+                        hidden_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (message_id, user_id)
+                    );
+
                     CREATE TABLE IF NOT EXISTS anticeil_colony_templates (
                         code VARCHAR(64) PRIMARY KEY,
                         hub_id VARCHAR(128) NOT NULL,
@@ -1480,15 +1487,30 @@ async function setupCommunityApi(app) {
                         clearedAfter = clr[0].cleared_at;
                     }
                 }
-                const rows = clearedAfter
-                    ? await ds.query(
-                        'SELECT * FROM anticeil_community_messages WHERE channel_id = $1 AND created_at > $2 ORDER BY created_at ASC LIMIT 200',
-                        [channelId, clearedAfter]
-                    )
-                    : await ds.query(
+                const hasUser = Boolean(reqUserId && reqUserId !== 'default-user');
+                let rows;
+                if (hasUser && clearedAfter) {
+                    rows = await ds.query(
+                        `SELECT m.* FROM anticeil_community_messages m
+                         WHERE m.channel_id = $1 AND m.created_at > $2
+                           AND NOT EXISTS (SELECT 1 FROM anticeil_message_hides mh WHERE mh.message_id = m.id AND mh.user_id = $3)
+                         ORDER BY m.created_at ASC LIMIT 200`,
+                        [channelId, clearedAfter, reqUserId]
+                    );
+                } else if (hasUser) {
+                    rows = await ds.query(
+                        `SELECT m.* FROM anticeil_community_messages m
+                         WHERE m.channel_id = $1
+                           AND NOT EXISTS (SELECT 1 FROM anticeil_message_hides mh WHERE mh.message_id = m.id AND mh.user_id = $2)
+                         ORDER BY m.created_at ASC LIMIT 200`,
+                        [channelId, reqUserId]
+                    );
+                } else {
+                    rows = await ds.query(
                         'SELECT * FROM anticeil_community_messages WHERE channel_id = $1 ORDER BY created_at ASC LIMIT 200',
                         [channelId]
                     );
+                }
                 return (rows || []).map(r => ({
                     id: r.id,
                     channelId: r.channel_id,
@@ -1704,6 +1726,8 @@ async function setupCommunityApi(app) {
     const deleteMessageHandler = async (req) => {
         await ensureTables();
         const { id } = req.params;
+        const scope = String(req.query?.scope || req.body?.scope || 'everyone').toLowerCase();
+        const reqUserId = getReqUserId(req);
         let channelId = null;
         const ds = await getDb();
         if (ds && dbReady) {
@@ -1712,7 +1736,20 @@ async function setupCommunityApi(app) {
                 if (found && found[0]) {
                     channelId = found[0].channel_id;
                 }
+                if (scope === 'me' && reqUserId && reqUserId !== 'default-user') {
+                    await ds.query(
+                        `INSERT INTO anticeil_message_hides (message_id, user_id, hidden_at)
+                         VALUES ($1, $2, NOW())
+                         ON CONFLICT (message_id, user_id) DO NOTHING`,
+                        [id, reqUserId]
+                    );
+                    if (app.io) {
+                        app.io.emit('COMMUNITY_MESSAGE_DELETED', { id, channelId, deletedForUserId: reqUserId });
+                    }
+                    return { success: true, id, channelId, scope: 'me' };
+                }
                 await ds.query('DELETE FROM anticeil_community_messages WHERE id = $1', [id]);
+                await ds.query('DELETE FROM anticeil_message_hides WHERE message_id = $1', [id]);
             } catch (e) {}
         }
         for (const ch in memoryMessages) {
@@ -1726,7 +1763,7 @@ async function setupCommunityApi(app) {
         if (app.io) {
             app.io.emit('COMMUNITY_MESSAGE_DELETED', { id, channelId });
         }
-        return { success: true, id, channelId };
+        return { success: true, id, channelId, scope: 'everyone' };
     };
 
     const clearDmHistoryHandler = async (req, reply) => {
