@@ -5463,6 +5463,39 @@ async function setupCommunityApi(app) {
         return reply.send({ success: true, friendId });
     };
 
+    const getPinnedFriendsHandler = async (req, reply) => {
+        const userId = req.query?.userId || getReqUserId(req);
+        if (!userId || userId === 'default-user') return reply.send([]);
+        const pinned = await kvGet(`pinned_friends_${userId}`, []);
+        return reply.send(Array.isArray(pinned) ? pinned.slice(0, 3) : []);
+    };
+
+    const togglePinFriendHandler = async (req, reply) => {
+        const { friendId } = req.params || {};
+        const userId = req.body?.userId || req.query?.userId || getReqUserId(req);
+        if (!userId || userId === 'default-user' || !friendId) {
+            return reply.status(400).send({ message: 'Invalid request' });
+        }
+        const key = `pinned_friends_${userId}`;
+        const current = await kvGet(key, []);
+        const list = Array.isArray(current) ? current.map(String) : [];
+        const fid = String(friendId);
+        let next;
+        let pinned;
+        if (list.includes(fid)) {
+            next = list.filter((id) => id !== fid);
+            pinned = false;
+        } else {
+            if (list.length >= 3) {
+                return reply.status(400).send({ message: 'Maksimal 3 teman yang dapat disematkan.' });
+            }
+            next = [fid, ...list];
+            pinned = true;
+        }
+        await kvSet(key, next);
+        return reply.send({ success: true, pinned, pinnedIds: next });
+    };
+
     const getMutualColoniesHandler = async (req, reply) => {
         await ensureTables();
         const currentUserId = req.query?.userId || getReqUserId(req);
@@ -7986,6 +8019,8 @@ async function setupCommunityApi(app) {
         app.get(`${dp}/v1/community/my-webhooks`, getMyColonyWebhooksHandler);
         app.get(`${dp}/v1/webhooks/mine`, getMyColonyWebhooksHandler);
         app.get(`${dp}/v1/community/users/:targetUserId/mutual-colonies`, getMutualColoniesHandler);
+        app.get(`${dp}/v1/community/friends/pinned`, getPinnedFriendsHandler);
+        app.post(`${dp}/v1/community/friends/:friendId/pin`, togglePinFriendHandler);
 
         app.get(`${dp}/v1/community/connectors`, getConnectorsHandler);
         app.post(`${dp}/v1/community/connectors`, createConnectorHandler);
