@@ -5050,7 +5050,7 @@ async function setupCommunityApi(app) {
 
     const getFriendRequestsHandler = async (req, reply) => {
         await ensureTables();
-        const userId = getReqUserId(req);
+        const userId = req.query?.userId || getReqUserId(req);
         const ds = await getDb();
         if (ds && dbReady) {
             try {
@@ -5108,7 +5108,7 @@ async function setupCommunityApi(app) {
 
     const sendFriendRequestHandler = async (req, reply) => {
         await ensureTables();
-        const userId = getReqUserId(req);
+        const userId = req.body?.userId || req.query?.userId || getReqUserId(req);
         const { targetUsername, targetUserId } = req.body || {};
         if (!targetUsername && !targetUserId) {
             return reply.status(400).send({ message: 'Target username atau user ID wajib diisi' });
@@ -5246,11 +5246,12 @@ async function setupCommunityApi(app) {
     const deleteFriendHandler = async (req, reply) => {
         await ensureTables();
         const { friendId } = req.params;
-        const userId = getReqUserId(req);
+        const userId = req.query?.userId || req.body?.userId || getReqUserId(req);
         const ds = await getDb();
-        if (ds && dbReady) {
+        if (ds && dbReady && userId && userId !== 'default-user' && friendId) {
             try {
                 await ds.query('DELETE FROM anticeil_friends WHERE (user_id = $1 AND friend_id = $2) OR (user_id = $2 AND friend_id = $1)', [userId, friendId]);
+                await ds.query('DELETE FROM anticeil_friend_requests WHERE (sender_id = $1 AND receiver_id = $2) OR (sender_id = $2 AND receiver_id = $1)', [userId, friendId]);
                 if (app.io) {
                     app.io.emit('COMMUNITY_FRIEND_REMOVED', { userId, friendId });
                 }
@@ -5291,10 +5292,13 @@ async function setupCommunityApi(app) {
 
     const blockUserHandler = async (req, reply) => {
         await ensureTables();
-        const userId = getReqUserId(req);
-        const targetUserId = req.body?.targetUserId || req.body?.userId;
+        const userId = req.body?.userId || req.query?.userId || getReqUserId(req);
+        const targetUserId = req.body?.targetUserId;
         if (!targetUserId) {
             return reply.status(400).send({ message: 'targetUserId wajib diisi' });
+        }
+        if (!userId || userId === 'default-user') {
+            return reply.status(401).send({ message: 'Unauthorized' });
         }
         if (targetUserId === userId) {
             return reply.status(400).send({ message: 'Tidak bisa memblokir diri sendiri' });
@@ -5330,10 +5334,10 @@ async function setupCommunityApi(app) {
 
     const unblockUserHandler = async (req, reply) => {
         await ensureTables();
-        const userId = getReqUserId(req);
+        const userId = req.query?.userId || req.body?.userId || getReqUserId(req);
         const { targetUserId } = req.params;
         const ds = await getDb();
-        if (ds && dbReady && targetUserId) {
+        if (ds && dbReady && userId && userId !== 'default-user' && targetUserId) {
             try {
                 await ds.query(
                     'DELETE FROM anticeil_blocked_users WHERE user_id = $1 AND blocked_user_id = $2',
