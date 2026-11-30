@@ -5421,10 +5421,12 @@ async function setupCommunityApi(app) {
         const ds = await getDb();
         if (ds && dbReady && userId && userId !== 'default-user' && friendId) {
             try {
-                await ds.query('DELETE FROM anticeil_friends WHERE (user_id = $1 AND friend_id = $2) OR (user_id = $2 AND friend_id = $1)', [userId, friendId]);
-                await ds.query('DELETE FROM anticeil_friend_requests WHERE (sender_id = $1 AND receiver_id = $2) OR (sender_id = $2 AND receiver_id = $1)', [userId, friendId]);
+                const myIds = await resolveEquivalentUserIds(ds, userId);
+                const friendIds = await resolveEquivalentUserIds(ds, friendId);
+                await ds.query('DELETE FROM anticeil_friends WHERE (user_id = ANY($1) AND friend_id = ANY($2)) OR (user_id = ANY($2) AND friend_id = ANY($1))', [myIds, friendIds]);
+                await ds.query('DELETE FROM anticeil_friend_requests WHERE (sender_id = ANY($1) AND receiver_id = ANY($2)) OR (sender_id = ANY($2) AND receiver_id = ANY($1))', [myIds, friendIds]);
                 if (app.io) {
-                    app.io.emit('COMMUNITY_FRIEND_REMOVED', { userId, friendId });
+                    app.io.emit('COMMUNITY_FRIEND_REMOVED', { userId, friendId, userIds: myIds, friendIds });
                 }
             } catch (e) {}
         }
