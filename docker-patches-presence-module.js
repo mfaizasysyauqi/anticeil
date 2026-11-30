@@ -5496,6 +5496,146 @@ async function setupCommunityApi(app) {
         return reply.send({ success: true, pinned, pinnedIds: next });
     };
 
+    const DEFAULT_CHAT_PREFS = {
+        archivedIds: [],
+        favouriteIds: [],
+        unreadIds: [],
+        pinnedColonyIds: [],
+        muted: {},
+        lists: [],
+    };
+
+    const normalizeChatPrefs = (raw) => {
+        const base = (raw && typeof raw === 'object') ? raw : {};
+        const muted = (base.muted && typeof base.muted === 'object') ? { ...base.muted } : {};
+        const now = Date.now();
+        for (const [k, v] of Object.entries(muted)) {
+            if (v && typeof v.until === 'number' && v.until > 0 && v.until <= now) {
+                delete muted[k];
+            }
+        }
+        return {
+            archivedIds: Array.isArray(base.archivedIds) ? base.archivedIds.map(String) : [],
+            favouriteIds: Array.isArray(base.favouriteIds) ? base.favouriteIds.map(String) : [],
+            unreadIds: Array.isArray(base.unreadIds) ? base.unreadIds.map(String) : [],
+            pinnedColonyIds: Array.isArray(base.pinnedColonyIds) ? base.pinnedColonyIds.map(String) : [],
+            muted,
+            lists: Array.isArray(base.lists) ? base.lists : [],
+        };
+    };
+
+    const getChatPrefsHandler = async (req, reply) => {
+        const userId = req.query?.userId || getReqUserId(req);
+        if (!userId || userId === 'default-user') return reply.send(DEFAULT_CHAT_PREFS);
+        const raw = await kvGet(`chat_prefs_${userId}`, DEFAULT_CHAT_PREFS);
+        return reply.send(normalizeChatPrefs(raw));
+    };
+
+    const updateChatPrefsActionHandler = async (req, reply) => {
+        const userId = req.body?.userId || req.query?.userId || getReqUserId(req);
+        const { targetId, action, duration } = req.body || {};
+        if (!userId || userId === 'default-user' || !targetId || !action) {
+            return reply.status(400).send({ message: 'Invalid request' });
+        }
+        const key = `chat_prefs_${userId}`;
+        const prefs = normalizeChatPrefs(await kvGet(key, DEFAULT_CHAT_PREFS));
+        const tid = String(targetId);
+
+        const toggleIn = (arr, add) => add ? (arr.includes(tid) ? arr : [tid, ...arr]) : arr.filter((x) => x !== tid);
+
+        switch (action) {
+            case 'archive': prefs.archivedIds = toggleIn(prefs.archivedIds, true); break;
+            case 'unarchive': prefs.archivedIds = toggleIn(prefs.archivedIds, false); break;
+            case 'favourite': prefs.favouriteIds = toggleIn(prefs.favouriteIds, true); break;
+            case 'unfavourite': prefs.favouriteIds = toggleIn(prefs.favouriteIds, false); break;
+            case 'mark_unread': prefs.unreadIds = toggleIn(prefs.unreadIds, true); break;
+            case 'mark_read': prefs.unreadIds = toggleIn(prefs.unreadIds, false); break;
+            case 'pin_colony': prefs.pinnedColonyIds = toggleIn(prefs.pinnedColonyIds, true); break;
+            case 'unpin_colony': prefs.pinnedColonyIds = toggleIn(prefs.pinnedColonyIds, false); break;
+            case 'mute': {
+                const dur = duration === '8h' || duration === '1w' ? duration : 'always';
+                const ms = dur === '8h' ? 8 * 3600 * 1000 : dur === '1w' ? 7 * 24 * 3600 * 1000 : null;
+                prefs.muted[tid] = {
+                    label: dur,
+                    until: ms ? Date.now() + ms : null,
+                };
+                break;
+            }
+            case 'unmute': {
+                delete prefs.muted[tid];
+                break;
+            }
+            default:
+                return reply.status(400).send({ message: 'Unknown action' });
+        }
+
+        await kvSet(key, prefs);
+        return reply.send({ success: true, prefs });
+    };
+
+    const createChatListHandler = async (req, reply) => {
+        const userId = req.body?.userId || req.query?.userId || getReqUserId(req);
+        const { name, itemIds } = req.body || {};
+        if (!userId || userId === 'default-user' || !name || !String(name).trim()) {
+            return reply.status(400).send({ message: 'List name is required' });
+        }
+        const key = `chat_prefs_${userId}`;
+        const prefs = normalizeChatPrefs(await kvGet(key, DEFAULT_CHAT_PREFS));
+        const newList = {
+            id: `list_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: String(name).trim(),
+            itemIds: Array.isArray(itemIds) ? Array.from(new Set(itemIds.map(String))) : [],
+            createdAt: new Date().toISOString(),
+        };
+        prefs.lists = [...prefs.lists, newList];
+        await kvSet(key, prefs);
+        return reply.send({ success: true, list: newList, prefs });
+    };
+
+    const updateChatListHandler = async (req, reply) => {
+        const userId = req.body?.userId || req.query?.userId || getReqUserId(req);
+        const { listId } = req.params || {};
+        const { name, itemIds, toggleItemId } = req.body || {};
+        if (!userId || userId === 'default-user' || !listId) {
+            return reply.status(400).send({ message: 'Invalid request' });
+        }
+        const key = `chat_prefs_${userId}`;
+        const prefs = normalizeChatPrefs(await kvGet(key, DEFAULT_CHAT_PREFS));
+        let found = false;
+        prefs.lists = prefs.lists.map((l) => {
+            if (l.id !== listId) return l;
+            found = true;
+            let nextIds = Array.isArray(l.itemIds) ? l.itemIds.map(String) : [];
+            if (Array.isArray(itemIds)) {
+                nextIds = Array.from(new Set(itemIds.map(String)));
+            } else if (toggleItemId) {
+                const tid = String(toggleItemId);
+                nextIds = nextIds.includes(tid) ? nextIds.filter((x) => x !== tid) : [...nextIds, tid];
+            }
+            return {
+                ...l,
+                name: name && String(name).trim() ? String(name).trim() : l.name,
+                itemIds: nextIds,
+            };
+        });
+        if (!found) return reply.status(404).send({ message: 'List not found' });
+        await kvSet(key, prefs);
+        return reply.send({ success: true, prefs });
+    };
+
+    const deleteChatListHandler = async (req, reply) => {
+        const userId = req.body?.userId || req.query?.userId || getReqUserId(req);
+        const { listId } = req.params || {};
+        if (!userId || userId === 'default-user' || !listId) {
+            return reply.status(400).send({ message: 'Invalid request' });
+        }
+        const key = `chat_prefs_${userId}`;
+        const prefs = normalizeChatPrefs(await kvGet(key, DEFAULT_CHAT_PREFS));
+        prefs.lists = prefs.lists.filter((l) => l.id !== listId);
+        await kvSet(key, prefs);
+        return reply.send({ success: true, prefs });
+    };
+
     const getMutualColoniesHandler = async (req, reply) => {
         await ensureTables();
         const currentUserId = req.query?.userId || getReqUserId(req);
@@ -8021,6 +8161,12 @@ async function setupCommunityApi(app) {
         app.get(`${dp}/v1/community/users/:targetUserId/mutual-colonies`, getMutualColoniesHandler);
         app.get(`${dp}/v1/community/friends/pinned`, getPinnedFriendsHandler);
         app.post(`${dp}/v1/community/friends/:friendId/pin`, togglePinFriendHandler);
+
+        app.get(`${dp}/v1/community/chat-prefs`, getChatPrefsHandler);
+        app.put(`${dp}/v1/community/chat-prefs/action`, updateChatPrefsActionHandler);
+        app.post(`${dp}/v1/community/chat-lists`, createChatListHandler);
+        app.put(`${dp}/v1/community/chat-lists/:listId`, updateChatListHandler);
+        app.delete(`${dp}/v1/community/chat-lists/:listId`, deleteChatListHandler);
 
         app.get(`${dp}/v1/community/connectors`, getConnectorsHandler);
         app.post(`${dp}/v1/community/connectors`, createConnectorHandler);
