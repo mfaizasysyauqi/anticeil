@@ -5135,33 +5135,54 @@ async function setupCommunityApi(app) {
     };
 
     // ── FRIENDS HANDLERS ──
+    const resolveEquivalentUserIds = async (ds, userId) => {
+        if (!ds || !userId || userId === 'default-user') return [String(userId || '')].filter(Boolean);
+        try {
+            const rows = await ds.query(
+                `SELECT u2.id
+                 FROM "user" u1
+                 JOIN "user" u2 ON u1."identityId" = u2."identityId"
+                 WHERE u1.id = $1 OR u1."identityId" = $1`,
+                [String(userId)]
+            );
+            const ids = new Set([String(userId)]);
+            for (const r of rows || []) {
+                if (r?.id) ids.add(String(r.id));
+            }
+            return Array.from(ids);
+        } catch {
+            return [String(userId)];
+        }
+    };
+
     const getFriendsHandler = async (req, reply) => {
         await ensureTables();
         const userId = req.query?.userId || getReqUserId(req);
         const ds = await getDb();
         if (ds && dbReady && userId && userId !== 'default-user') {
             try {
+                const myIds = await resolveEquivalentUserIds(ds, userId);
                 const rows = await ds.query(`
-                    SELECT DISTINCT ON (other_user_id)
-                        CASE WHEN f.user_id = $1 THEN f.friend_id ELSE f.user_id END as other_user_id,
+                    SELECT DISTINCT ON (COALESCE(NULLIF(LOWER(ui.email), ''), CASE WHEN f.user_id = ANY($1) THEN f.friend_id ELSE f.user_id END))
+                        CASE WHEN f.user_id = ANY($1) THEN f.friend_id ELSE f.user_id END as other_user_id,
                         COALESCE(
                             NULLIF(TRIM(CONCAT(ui."firstName", ' ', ui."lastName")), ''),
                             ui.email,
-                            CASE WHEN f.user_id = $1 THEN NULLIF(f.friend_name, '') ELSE NULL END,
-                            CASE WHEN f.user_id = $1 THEN NULLIF(f.friend_username, '') ELSE NULL END,
-                            CASE WHEN f.user_id = $1 THEN f.friend_id ELSE f.user_id END
+                            CASE WHEN f.user_id = ANY($1) THEN NULLIF(f.friend_name, '') ELSE NULL END,
+                            CASE WHEN f.user_id = ANY($1) THEN NULLIF(f.friend_username, '') ELSE NULL END,
+                            CASE WHEN f.user_id = ANY($1) THEN f.friend_id ELSE f.user_id END
                         ) as real_name,
                         ui.email as real_email,
-                        COALESCE(ui."imageUrl", CASE WHEN f.user_id = $1 THEN f.friend_avatar ELSE NULL END) as real_avatar,
+                        COALESCE(ui."imageUrl", CASE WHEN f.user_id = ANY($1) THEN f.friend_avatar ELSE NULL END) as real_avatar,
                         f.status,
                         f.created_at
                     FROM anticeil_friends f
-                    LEFT JOIN "user" u ON (CASE WHEN f.user_id = $1 THEN f.friend_id ELSE f.user_id END) = u.id
+                    LEFT JOIN "user" u ON (CASE WHEN f.user_id = ANY($1) THEN f.friend_id ELSE f.user_id END) = u.id
                     LEFT JOIN "user_identity" ui ON u."identityId" = ui.id
-                    WHERE (f.user_id = $1 OR f.friend_id = $1)
-                      AND (CASE WHEN f.user_id = $1 THEN f.friend_id ELSE f.user_id END) != $1
-                    ORDER BY other_user_id, f.created_at DESC
-                `, [userId]);
+                    WHERE (f.user_id = ANY($1) OR f.friend_id = ANY($1))
+                      AND NOT ((CASE WHEN f.user_id = ANY($1) THEN f.friend_id ELSE f.user_id END) = ANY($1))
+                    ORDER BY COALESCE(NULLIF(LOWER(ui.email), ''), CASE WHEN f.user_id = ANY($1) THEN f.friend_id ELSE f.user_id END), f.created_at DESC
+                `, [myIds]);
 
                 return reply.send((rows || []).map(r => ({
                     id: r.other_user_id,
@@ -5183,8 +5204,9 @@ async function setupCommunityApi(app) {
         await ensureTables();
         const userId = req.query?.userId || getReqUserId(req);
         const ds = await getDb();
-        if (ds && dbReady) {
+        if (ds && dbReady && userId && userId !== 'default-user') {
             try {
+                const myIds = await resolveEquivalentUserIds(ds, userId);
                 const rows = await ds.query(`
                     SELECT 
                         fr.id,
@@ -5205,12 +5227,12 @@ async function setupCommunityApi(app) {
                     LEFT JOIN "user_identity" s_ui ON su."identityId" = s_ui.id
                     LEFT JOIN "user" ru ON fr.receiver_id = ru.id
                     LEFT JOIN "user_identity" r_ui ON ru."identityId" = r_ui.id
-                    WHERE fr.receiver_id = $1 OR fr.sender_id = $1
+                    WHERE fr.receiver_id = ANY($1) OR fr.sender_id = ANY($1)
                     ORDER BY fr.created_at DESC
-                `, [userId]);
+                `, [myIds]);
 
                 return reply.send((rows || []).map(r => {
-                    const isIncoming = r.receiver_id === userId;
+                    const isIncoming = myIds.includes(r.receiver_id);
                     const targetName = isIncoming ? r.s_name : r.r_name;
                     const targetEmail = isIncoming ? r.s_email : r.r_email;
                     const targetAvatar = isIncoming ? r.s_avatar : r.r_avatar;
@@ -5269,10 +5291,13 @@ async function setupCommunityApi(app) {
 
         if (ds && dbReady) {
             try {
+                const senderIds = await resolveEquivalentUserIds(ds, userId);
+                const receiverIds = await resolveEquivalentUserIds(ds, resolvedReceiverId);
+
                 // Check if either user has blocked the other
                 const blockedRows = await ds.query(
-                    'SELECT 1 FROM anticeil_blocked_users WHERE (user_id = $1 AND blocked_user_id = $2) OR (user_id = $2 AND blocked_user_id = $1)',
-                    [userId, resolvedReceiverId]
+                    'SELECT 1 FROM anticeil_blocked_users WHERE (user_id = ANY($1) AND blocked_user_id = ANY($2)) OR (user_id = ANY($2) AND blocked_user_id = ANY($1))',
+                    [senderIds, receiverIds]
                 );
                 if (blockedRows && blockedRows.length > 0) {
                     return reply.status(403).send({ message: 'Tidak dapat mengirim permintaan pertemanan karena salah satu pengguna memblokir' });
@@ -5280,8 +5305,8 @@ async function setupCommunityApi(app) {
 
                 // Check if already friends
                 const existingFriends = await ds.query(
-                    'SELECT 1 FROM anticeil_friends WHERE (user_id = $1 AND friend_id = $2) OR (user_id = $2 AND friend_id = $1)',
-                    [userId, resolvedReceiverId]
+                    'SELECT 1 FROM anticeil_friends WHERE (user_id = ANY($1) AND friend_id = ANY($2)) OR (user_id = ANY($2) AND friend_id = ANY($1))',
+                    [senderIds, receiverIds]
                 );
                 if (existingFriends && existingFriends.length > 0) {
                     return reply.status(400).send({ message: 'Sudah berteman dengan pengguna ini' });
@@ -5289,11 +5314,11 @@ async function setupCommunityApi(app) {
 
                 // Check if friend request already exists
                 const existingReqs = await ds.query(
-                    'SELECT 1 FROM anticeil_friend_requests WHERE (sender_id = $1 AND receiver_id = $2) OR (sender_id = $2 AND receiver_id = $1)',
-                    [userId, resolvedReceiverId]
+                    'SELECT 1 FROM anticeil_friend_requests WHERE (sender_id = ANY($1) AND receiver_id = ANY($2)) OR (sender_id = ANY($2) AND receiver_id = ANY($1))',
+                    [senderIds, receiverIds]
                 );
                 if (existingReqs && existingReqs.length > 0) {
-                    return reply.status(400).send({ message: 'Permintaan pertemanan sudah pernah dikirim sebelumnya' });
+                    return reply.status(400).send({ message: 'Permintaan pertemanan sudah ada di antara kalian' });
                 }
 
                 await ds.query(
@@ -5301,7 +5326,12 @@ async function setupCommunityApi(app) {
                     [id, userId, senderName, senderUsername, senderAvatar, resolvedReceiverId, resolvedReceiverName, 'pending']
                 );
                 if (app.io) {
-                    app.io.emit('COMMUNITY_FRIEND_REQUEST_SENT', { senderId: userId, receiverId: resolvedReceiverId });
+                    app.io.emit('COMMUNITY_FRIEND_REQUEST_SENT', {
+                        senderId: userId,
+                        receiverId: resolvedReceiverId,
+                        senderIds,
+                        receiverIds,
+                    });
                 }
                 return reply.send({ success: true, id, message: `Permintaan pertemanan dikirim ke ${resolvedReceiverName}` });
             } catch (e) {
@@ -5321,7 +5351,9 @@ async function setupCommunityApi(app) {
                 const reqRows = await ds.query('SELECT * FROM anticeil_friend_requests WHERE id = $1', [id]);
                 if (reqRows && reqRows[0]) {
                     const fr = reqRows[0];
-                    const otherUserId = fr.sender_id === userId ? fr.receiver_id : fr.sender_id;
+                    const myIds = await resolveEquivalentUserIds(ds, userId);
+                    const otherUserId = myIds.includes(fr.sender_id) ? fr.receiver_id : fr.sender_id;
+                    const otherIds = await resolveEquivalentUserIds(ds, otherUserId);
 
                     const userMe = await getDbUserProfile(ds, userId);
                     const userOther = await getDbUserProfile(ds, otherUserId);
@@ -5349,9 +5381,17 @@ async function setupCommunityApi(app) {
                         [fId2, otherUserId, userId, meName, meUsername, meAvatar, meEmail, 'accepted']
                     );
 
-                    await ds.query('DELETE FROM anticeil_friend_requests WHERE id = $1', [id]);
+                    await ds.query(
+                        'DELETE FROM anticeil_friend_requests WHERE id = $1 OR (sender_id = ANY($2) AND receiver_id = ANY($3)) OR (sender_id = ANY($3) AND receiver_id = ANY($2))',
+                        [id, myIds, otherIds]
+                    );
                     if (app.io) {
-                        app.io.emit('COMMUNITY_FRIEND_REQUEST_ACCEPTED', { userId, friendId: otherUserId });
+                        app.io.emit('COMMUNITY_FRIEND_REQUEST_ACCEPTED', {
+                            userId,
+                            friendId: otherUserId,
+                            userIds: myIds,
+                            friendIds: otherIds,
+                        });
                     }
                     return reply.send({ success: true, friendId: otherUserId });
                 }
