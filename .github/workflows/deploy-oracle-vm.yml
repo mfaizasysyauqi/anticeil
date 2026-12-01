@@ -58,11 +58,19 @@ jobs:
 
       - name: Deploy to Oracle VM via SSH
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          MAYAR_API_KEY: ${{ secrets.MAYAR_API_KEY }}
+          MAYAR_BASE_URL: ${{ secrets.MAYAR_BASE_URL }}
+          MAYAR_WEBHOOK_TOKEN: ${{ secrets.MAYAR_WEBHOOK_TOKEN }}
+          LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}
+          LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
+          LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
         with:
           host: ${{ secrets.ORACLE_VM_HOST }}
           username: ${{ secrets.ORACLE_VM_USER }}
           key: ${{ secrets.ORACLE_VM_SSH_KEY }}
           port: ${{ secrets.ORACLE_VM_PORT || 22 }}
+          envs: MAYAR_API_KEY,MAYAR_BASE_URL,MAYAR_WEBHOOK_TOKEN,LIVEKIT_URL,LIVEKIT_API_KEY,LIVEKIT_API_SECRET
           script: |
             set -e
             cd ~/anticeil
@@ -207,6 +215,21 @@ jobs:
             # Configure Allowed Embed Origins in .env for framing inside chat.anticeil.com
             EMBED_ORIGINS="https://anticeil.com,https://chat.anticeil.com,https://dev-chat.anticeil.com,http://localhost:5173,http://localhost:3000,http://localhost:3005"
             grep -q '^AP_ALLOWED_EMBED_ORIGINS=' .env && sed -i "s|^AP_ALLOWED_EMBED_ORIGINS=.*|AP_ALLOWED_EMBED_ORIGINS=$EMBED_ORIGINS|" .env || echo "AP_ALLOWED_EMBED_ORIGINS=$EMBED_ORIGINS" >> .env
+
+            # Sync Mayar & LiveKit secrets into .env on Oracle VM
+            upsert_env() {
+              local k="$1" v="$2"
+              [ -z "$v" ] && return 0
+              grep -v "^${k}=" .env > .env.tmp || true
+              printf '%s=%s\n' "$k" "$v" >> .env.tmp
+              mv .env.tmp .env
+            }
+            upsert_env "MAYAR_API_KEY" "$MAYAR_API_KEY"
+            upsert_env "MAYAR_BASE_URL" "${MAYAR_BASE_URL:-https://api.mayar.id/hl/v1}"
+            upsert_env "MAYAR_WEBHOOK_TOKEN" "$MAYAR_WEBHOOK_TOKEN"
+            upsert_env "LIVEKIT_URL" "$LIVEKIT_URL"
+            upsert_env "LIVEKIT_API_KEY" "$LIVEKIT_API_KEY"
+            upsert_env "LIVEKIT_API_SECRET" "$LIVEKIT_API_SECRET"
 
             # Stop app, workers, chat, and livekit before cache wipe
             docker compose stop app worker chat livekit || true
