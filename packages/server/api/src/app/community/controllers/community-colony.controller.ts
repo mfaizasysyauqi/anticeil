@@ -4,6 +4,20 @@ import { authenticateOrThrow } from '../../core/security/v2/authn/authenticate';
 import { communityService } from '../community.service';
 import { stampAttachmentsOnCreate } from '../media-retention.service';
 
+const MAX_COLONY_CHANNELS = 500;
+const MAX_COLONY_ROLES = 250;
+const MAX_VOICE_USERS_MESH = 25;
+const MAX_STAGE_LISTENERS_MESH = 100;
+
+function clampChannelUserLimit(type: string | undefined, userLimit: unknown): number | undefined {
+  if (typeof userLimit !== 'number' || !Number.isFinite(userLimit)) return undefined;
+  const normalized = Math.max(0, Math.floor(userLimit));
+  if (normalized === 0) return 0;
+  if (type === 'voice') return Math.min(normalized, MAX_VOICE_USERS_MESH);
+  if (type === 'stage') return Math.min(normalized, MAX_STAGE_LISTENERS_MESH);
+  return normalized;
+}
+
 export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
   // ── Colony Management & Discovery Endpoints ──
   app.post('/colony/colonies/reset-all', {
@@ -764,11 +778,23 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
 
   app.post('/colony/channels', {
     config: { security: securityAccess.public() },
-  }, async (req) => {
+  }, async (req, reply) => {
     const body = (req.body as any) || {};
     const colonyId = body.colonyId || body.hubId || 'anticeil';
     const key = `colony_channels_${colonyId}`;
     const channels = await communityService.get<any[]>(key, []);
+    const isDmChannel = Boolean(body.isDirectMessage) || Boolean(body.isGroupDm);
+    const nonDmChannels = channels.filter((c) => !c.isDirectMessage && !c.isGroupDm && c.id !== body.id);
+
+    if (!isDmChannel && nonDmChannels.length >= MAX_COLONY_CHANNELS) {
+      return reply.status(400).send({
+        error: 'COLONY_CHANNEL_LIMIT_REACHED',
+        message: `Maksimal ${MAX_COLONY_CHANNELS} channel per Colony telah tercapai.`,
+      });
+    }
+
+    const channelType = body.type || 'text';
+    const clampedUserLimit = clampChannelUserLimit(channelType, body.userLimit);
 
     const newChannel = {
       id: body.id || `ch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -776,7 +802,7 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
       description: body.description || '',
       category: body.category || 'CHANNELS',
       colonyId,
-      type: body.type || 'text',
+      type: channelType,
       isPrivate: Boolean(body.isPrivate),
       categoryId: body.categoryId || null,
       categoryName: body.categoryName || null,
@@ -785,6 +811,7 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
       dmUserIds: Array.isArray(body.dmUserIds) ? body.dmUserIds : undefined,
       ownerId: body.ownerId || undefined,
       avatar: body.avatar || undefined,
+      ...(clampedUserLimit !== undefined ? { userLimit: clampedUserLimit } : {}),
       createdAt: new Date().toISOString(),
     };
 
@@ -804,7 +831,13 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
     const index = channels.findIndex((c) => c.id === id);
 
     if (index !== -1) {
-      const updatedChannel = { ...channels[index], ...body };
+      const nextType = body.type || channels[index].type;
+      const clampedUserLimit = clampChannelUserLimit(nextType, body.userLimit);
+      const updatedChannel = {
+        ...channels[index],
+        ...body,
+        ...(clampedUserLimit !== undefined ? { userLimit: clampedUserLimit } : {}),
+      };
       channels[index] = updatedChannel;
       await communityService.set(key, channels);
       return updatedChannel;
@@ -1387,11 +1420,20 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
 
   app.post('/colony/colonies/:colonyId/roles', {
     config: { security: securityAccess.public() },
-  }, async (req) => {
+  }, async (req, reply) => {
     const { colonyId } = (req.params as any) || {};
     const body = (req.body as any) || {};
     const key = `colony_roles_${colonyId}`;
     const roles = await communityService.get<any[]>(key, []);
+    const isExisting = body.id ? roles.some((r) => r.id === body.id) : false;
+
+    if (!isExisting && roles.length >= MAX_COLONY_ROLES) {
+      return reply.status(400).send({
+        error: 'COLONY_ROLE_LIMIT_REACHED',
+        message: `Maksimal ${MAX_COLONY_ROLES} role per Colony telah tercapai.`,
+      });
+    }
+
     const newRole = {
       id: body.id || `role_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       colonyId,
