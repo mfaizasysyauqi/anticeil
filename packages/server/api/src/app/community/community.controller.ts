@@ -4,6 +4,7 @@ import { communityBillingController } from './controllers/community-billing.cont
 import { communityColonyController } from './controllers/community-colony.controller';
 import { communityShopController } from './controllers/community-shop.controller';
 import { communityUserController } from './controllers/community-user.controller';
+import { communityConnectorsController } from './controllers/community-connectors.controller';
 
 export const communityController: FastifyPluginAsyncZod = async (app) => {
   // ── 1. Register Modular Sub-Controllers ──
@@ -12,6 +13,7 @@ export const communityController: FastifyPluginAsyncZod = async (app) => {
   await app.register(communityColonyController);
   await app.register(communityShopController);
   await app.register(communityUserController);
+  await app.register(communityConnectorsController);
 
   // ── 2. Realtime Voice Call Signaling Socket Relay ──
   if ((app as any).io) {

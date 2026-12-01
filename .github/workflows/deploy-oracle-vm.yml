@@ -65,12 +65,14 @@ jobs:
           LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}
           LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
           LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
+          GH_OAUTH_CLIENT_ID: ${{ secrets.GH_OAUTH_CLIENT_ID }}
+          GH_OAUTH_CLIENT_SECRET: ${{ secrets.GH_OAUTH_CLIENT_SECRET }}
         with:
           host: ${{ secrets.ORACLE_VM_HOST }}
           username: ${{ secrets.ORACLE_VM_USER }}
           key: ${{ secrets.ORACLE_VM_SSH_KEY }}
           port: ${{ secrets.ORACLE_VM_PORT || 22 }}
-          envs: MAYAR_API_KEY,MAYAR_BASE_URL,MAYAR_WEBHOOK_TOKEN,LIVEKIT_URL,LIVEKIT_API_KEY,LIVEKIT_API_SECRET
+          envs: MAYAR_API_KEY,MAYAR_BASE_URL,MAYAR_WEBHOOK_TOKEN,LIVEKIT_URL,LIVEKIT_API_KEY,LIVEKIT_API_SECRET,GH_OAUTH_CLIENT_ID,GH_OAUTH_CLIENT_SECRET
           script: |
             set -e
             cd ~/anticeil
@@ -230,6 +232,8 @@ jobs:
             upsert_env "LIVEKIT_URL" "$LIVEKIT_URL"
             upsert_env "LIVEKIT_API_KEY" "$LIVEKIT_API_KEY"
             upsert_env "LIVEKIT_API_SECRET" "$LIVEKIT_API_SECRET"
+            upsert_env "GITHUB_CLIENT_ID" "$GH_OAUTH_CLIENT_ID"
+            upsert_env "GITHUB_CLIENT_SECRET" "$GH_OAUTH_CLIENT_SECRET"
 
             # Stop app, workers, chat, and livekit before cache wipe
             docker compose stop app worker chat livekit || true
