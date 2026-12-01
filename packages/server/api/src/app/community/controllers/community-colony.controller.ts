@@ -3,6 +3,7 @@ import { securityAccess } from '../../core/security/authorization/fastify-securi
 import { authenticateOrThrow } from '../../core/security/v2/authn/authenticate';
 import { communityService } from '../community.service';
 import { stampAttachmentsOnCreate } from '../media-retention.service';
+import { livekitService } from '../livekit.service';
 
 const MAX_COLONY_CHANNELS = 500;
 const MAX_COLONY_ROLES = 250;
@@ -1786,6 +1787,56 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
     const body = (req.body as any) || {};
     await communityService.set(`colony_onboarding_${colonyId}`, { ...body, colonyId, updatedAt: new Date().toISOString() });
     return { success: true, colonyId };
+  });
+
+  // ── LiveKit SFU Token Endpoint (Voice & Stage Channels) ──
+  app.post('/colony/channels/:channelId/livekit-token', {
+    config: { security: securityAccess.public() },
+  }, async (req) => {
+    if (!livekitService.isConfigured()) {
+      return { configured: false, url: '', token: '', roomName: '' };
+    }
+
+    const { channelId } = (req.params as any) || {};
+    const body = (req.body as any) || {};
+    const authHeader = req.headers['authorization'];
+    let identity = String(body.userId || `guest_${Date.now()}`);
+    let name = String(body.userName || 'Anticeil Member');
+    let avatar = body.userAvatar || undefined;
+
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      try {
+        const principal = await authenticateOrThrow(req.log, authHeader);
+        if (principal) {
+          const userPrincipal = principal as any;
+          identity = principal.id;
+          name =
+            `${userPrincipal.firstName || ''} ${userPrincipal.lastName || ''}`.trim() ||
+            userPrincipal.email ||
+            name;
+          avatar = userPrincipal.imageUrl || avatar;
+        }
+      } catch {}
+    }
+
+    const isStageAudience = body.channelType === 'stage' && body.isSpeaker === false;
+    const roomName = `colony_${channelId}`;
+    const token = livekitService.createRoomToken({
+      roomName,
+      identity,
+      name,
+      metadata: JSON.stringify({ userId: identity, userName: name, userAvatar: avatar }),
+      canPublish: !isStageAudience,
+      canSubscribe: true,
+      canPublishData: true,
+    });
+
+    return {
+      configured: true,
+      url: livekitService.getPublicUrl(),
+      token,
+      roomName,
+    };
   });
 
 };

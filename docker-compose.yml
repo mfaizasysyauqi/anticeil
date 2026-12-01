@@ -60,6 +60,22 @@ services:
       - 'redis_data:/data'
     networks:
       - activepieces
+  livekit:
+    image: 'livekit/livekit-server:latest'
+    container_name: anticeil-livekit
+    restart: unless-stopped
+    mem_limit: 2g
+    command: --config /etc/livekit.yaml
+    ports:
+      - '7880:7880'
+      - '7881:7881'
+      - '50000-60000:50000-60000/udp'
+    environment:
+      - 'LIVEKIT_KEYS=${LIVEKIT_API_KEY:-devkey}: ${LIVEKIT_API_SECRET:-secret}'
+    volumes:
+      - './livekit.yaml:/etc/livekit.yaml:ro'
+    networks:
+      - activepieces
 volumes:
   postgres_data:
   redis_data:
