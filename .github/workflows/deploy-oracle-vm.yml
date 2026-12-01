@@ -109,15 +109,15 @@ jobs:
             EMBED_ORIGINS="https://anticeil.com,https://chat.anticeil.com,https://dev-chat.anticeil.com,http://localhost:5173,http://localhost:3000,http://localhost:3005"
             grep -q '^AP_ALLOWED_EMBED_ORIGINS=' .env && sed -i "s|^AP_ALLOWED_EMBED_ORIGINS=.*|AP_ALLOWED_EMBED_ORIGINS=$EMBED_ORIGINS|" .env || echo "AP_ALLOWED_EMBED_ORIGINS=$EMBED_ORIGINS" >> .env
 
-            # Stop app, workers, and chat before cache wipe
-            docker compose stop app worker chat || true
+            # Stop app, workers, chat, and livekit before cache wipe
+            docker compose stop app worker chat livekit || true
 
             # Completely purge cache on host so any stale piece extraction or lockfile is cleaned
             sudo rm -rf ./cache
             mkdir -p ./cache
 
             # Recreate containers with new image
-            docker compose up -d --force-recreate app worker chat
+            docker compose up -d --force-recreate app worker chat livekit
 
             # Wait and inspect container status
             sleep 8
