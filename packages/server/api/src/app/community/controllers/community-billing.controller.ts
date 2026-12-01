@@ -3,6 +3,7 @@ import { securityAccess } from '../../core/security/authorization/fastify-securi
 import { authenticateOrThrow } from '../../core/security/v2/authn/authenticate';
 import { communityService } from '../community.service';
 import { midtransService } from '../../billing/midtrans.service';
+import { mayarService } from '../../billing/mayar.service';
 import {
   COLONY_RETENTION_DAYS,
   DOWNGRADE_GRACE_DAYS,
@@ -139,11 +140,8 @@ export const communityBillingController: FastifyPluginAsyncZod = async (app) => 
     return { success: true, gift: newGift, message: 'Kode hadiah berhasil diklaim!' };
   });
 
-  // ── Midtrans Payment Gateway Endpoints (Sandbox & Production) ──
-  app.post('/billing/midtrans-token', {
-    config: { security: securityAccess.public() },
-  }, async (req) => {
-    const body = (req.body as any) || {};
+  // ── Shared Order Helpers (Midtrans & Mayar) ──
+  const resolveOrderCustomer = async (req: any) => {
     const authHeader = req.headers['authorization'];
     let userEmail = 'user@anticeil.com';
     let userName = 'Anticeil Customer';
@@ -160,7 +158,10 @@ export const communityBillingController: FastifyPluginAsyncZod = async (app) => 
         }
       } catch {}
     }
+    return { userId, userName, userEmail };
+  };
 
+  const resolveOrderPricing = (body: any) => {
     const {
       isGift,
       giftType,
@@ -180,7 +181,6 @@ export const communityBillingController: FastifyPluginAsyncZod = async (app) => 
 
     let grossAmount = 0;
     let finalItemName = 'Anticeil Services';
-    const orderId = `ATC-${Date.now()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
 
     if (isGift || giftType || tier) {
       const gType = giftType || tier || 'pollen';
@@ -208,7 +208,16 @@ export const communityBillingController: FastifyPluginAsyncZod = async (app) => 
       finalItemName = itemName || `Item Shop #${itemId}`;
     } else if (planKey || plan) {
       const key = planKey || plan;
-      if (key === 'enterprise') {
+      if (key === 'nectar_basic') {
+        grossAmount = cycle === 'year' ? 290000 : 29000;
+        finalItemName = `Anticeil Pollen Basic (${cycle})`;
+      } else if (key === 'nectar_boost') {
+        grossAmount = cycle === 'year' ? 850000 : 85000;
+        finalItemName = `Anticeil Nectar (${cycle})`;
+      } else if (key === 'royal_enterprise') {
+        grossAmount = cycle === 'year' ? 4990000 : 499000;
+        finalItemName = `Anticeil Royal Enterprise (${cycle})`;
+      } else if (key === 'enterprise') {
         grossAmount = cycle === 'year' ? 99900000 : 9990000;
         finalItemName = `Anticeil Enterprise (${cycle})`;
       } else if (key === 'team') {
@@ -223,32 +232,169 @@ export const communityBillingController: FastifyPluginAsyncZod = async (app) => 
       finalItemName = itemName || 'Anticeil Transaction';
     }
 
+    return {
+      grossAmount,
+      finalItemName,
+      isGift: Boolean(isGift || giftType || tier),
+      giftType: giftType || tier,
+      isBoost: Boolean(isBoost),
+      count,
+      colonyId,
+      planKey: planKey || plan,
+      cycle,
+      isShop: Boolean(isShop || itemId),
+      itemId,
+    };
+  };
+
+  const fulfillOrder = async ({
+    orderId,
+    orderMeta,
+    storageKey,
+    isSuccess,
+    gatewayLabel,
+  }: {
+    orderId: string;
+    orderMeta: any;
+    storageKey: string;
+    isSuccess: boolean;
+    gatewayLabel: string;
+  }) => {
+    if (!orderMeta) {
+      return {
+        success: true,
+        message: `Pembayaran ${gatewayLabel} berhasil!`,
+      };
+    }
+
+    if (orderMeta.fulfilledAt && isSuccess) {
+      return orderMeta.fulfillResult || {
+        success: true,
+        message: `Pembayaran ${gatewayLabel} sudah terverifikasi.`,
+      };
+    }
+
+    const trxList = await communityService.get<any[]>('billing_transactions', []);
+    const newTrx = {
+      id: `trx_${Date.now()}`,
+      description: `${gatewayLabel}: ${orderMeta.itemName}`,
+      amount: orderMeta.grossAmount,
+      currency: 'IDR',
+      status: isSuccess ? 'settlement' : 'pending',
+      paymentMethod: gatewayLabel,
+      orderId,
+      createdAt: new Date().toISOString(),
+    };
+    await communityService.set('billing_transactions', [newTrx, ...trxList]);
+
+    let result: any = {
+      success: true,
+      message: `Pembayaran ${gatewayLabel} berhasil!`,
+    };
+
+    if (orderMeta.isGift) {
+      const giftCode = `ATC-${(orderMeta.giftType || 'GFT').toUpperCase().replace(/[^A-Z0-9]/g, '')}-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+      const newGift = {
+        id: `gift_${Date.now()}`,
+        orderId,
+        code: giftCode,
+        type: orderMeta.giftType || 'pollen',
+        title: orderMeta.itemName,
+        redeemed: false,
+        buyerName: orderMeta.userName,
+        buyerEmail: orderMeta.userEmail,
+        createdAt: new Date().toISOString(),
+      };
+      const giftsList = await communityService.get<any[]>('billing_gifts', []);
+      await communityService.set('billing_gifts', [newGift, ...giftsList]);
+      result = {
+        success: true,
+        isGift: true,
+        code: giftCode,
+        gift: newGift,
+        message: `Pembayaran hadiah ${gatewayLabel} berhasil diverifikasi!`,
+      };
+    } else if (orderMeta.isBoost) {
+      result = {
+        success: true,
+        message: `Berhasil menambahkan ${orderMeta.count} Colony Boost!`,
+      };
+    } else if (orderMeta.planKey) {
+      const boostSlots =
+        orderMeta.planKey === 'royal_enterprise' || orderMeta.planKey === 'enterprise'
+          ? 10
+          : orderMeta.planKey === 'nectar_boost'
+          ? 2
+          : 0;
+      const sub = {
+        planId: orderMeta.planKey,
+        planName: `Anticeil ${orderMeta.planKey}`,
+        status: 'active',
+        boostSlots,
+        currentPeriodEnd: new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString(),
+        planEndedAt: null,
+        perks: ['Badge Eksklusif', 'Upload hingga 500MB', 'Resolusi Video HD'],
+      };
+      await communityService.set('user_subscription', sub);
+      result = {
+        success: true,
+        plan: orderMeta.planKey,
+        message: `Langganan berhasil diaktifkan melalui ${gatewayLabel}!`,
+      };
+    } else if (orderMeta.isShop && orderMeta.itemId) {
+      result = {
+        success: true,
+        isShop: true,
+        itemId: orderMeta.itemId,
+        message: `Item berhasil dibeli melalui ${gatewayLabel}!`,
+      };
+    }
+
+    if (isSuccess) {
+      await communityService.set(storageKey, {
+        ...orderMeta,
+        fulfilledAt: new Date().toISOString(),
+        fulfillResult: result,
+      });
+    }
+
+    return result;
+  };
+
+  // ── Midtrans Payment Gateway Endpoints (Sandbox & Production) ──
+  app.post('/billing/midtrans-token', {
+    config: { security: securityAccess.public() },
+  }, async (req) => {
+    const body = (req.body as any) || {};
+    const { userId, userName, userEmail } = await resolveOrderCustomer(req);
+    const pricing = resolveOrderPricing(body);
+    const orderId = `ATC-${Date.now()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+
     try {
       const snap = await midtransService.createSnapToken({
         orderId,
-        grossAmount,
+        grossAmount: pricing.grossAmount,
         customerName: userName,
         customerEmail: userEmail,
-        itemName: finalItemName,
+        itemName: pricing.finalItemName,
       });
 
-      // Save order metadata to communityService for later verification
       await communityService.set(`midtrans_order_${orderId}`, {
         orderId,
         userId,
         userName,
         userEmail,
-        grossAmount,
-        itemName: finalItemName,
-        isGift: Boolean(isGift || giftType || tier),
-        giftType: giftType || tier,
-        isBoost: Boolean(isBoost),
-        count,
-        colonyId,
-        planKey: planKey || plan,
-        cycle,
-        isShop: Boolean(isShop || itemId),
-        itemId,
+        grossAmount: pricing.grossAmount,
+        itemName: pricing.finalItemName,
+        isGift: pricing.isGift,
+        giftType: pricing.giftType,
+        isBoost: pricing.isBoost,
+        count: pricing.count,
+        colonyId: pricing.colonyId,
+        planKey: pricing.planKey,
+        cycle: pricing.cycle,
+        isShop: pricing.isShop,
+        itemId: pricing.itemId,
         createdAt: new Date().toISOString(),
       });
 
@@ -277,7 +423,8 @@ export const communityBillingController: FastifyPluginAsyncZod = async (app) => 
       return { success: false, message: 'orderId wajib diisi' };
     }
 
-    const orderMeta = await communityService.get<any>(`midtrans_order_${orderId}`, null);
+    const storageKey = `midtrans_order_${orderId}`;
+    const orderMeta = await communityService.get<any>(storageKey, null);
     let status: any = null;
     let isSuccess = false;
 
@@ -295,89 +442,187 @@ export const communityBillingController: FastifyPluginAsyncZod = async (app) => 
       isSuccess = true;
     }
 
-    // Process fulfilment
-    if (orderMeta) {
-      // 1. Log transaction in billing_transactions
-      const trxList = await communityService.get<any[]>('billing_transactions', []);
-      const newTrx = {
-        id: `trx_${Date.now()}`,
-        description: `Midtrans: ${orderMeta.itemName}`,
-        amount: orderMeta.grossAmount,
-        currency: 'IDR',
-        status: isSuccess ? 'settlement' : 'pending',
-        paymentMethod: 'Midtrans Sandbox',
-        orderId,
-        createdAt: new Date().toISOString(),
+    return fulfillOrder({
+      orderId,
+      orderMeta,
+      storageKey,
+      isSuccess,
+      gatewayLabel: 'Midtrans Sandbox',
+    });
+  });
+
+  // ── Mayar.id Production Payment Gateway Endpoints ──
+  app.post('/billing/mayar-checkout', {
+    config: { security: securityAccess.public() },
+  }, async (req) => {
+    if (!mayarService.isConfigured()) {
+      return {
+        configured: false,
+        paymentUrl: '',
+        orderId: '',
       };
-      await communityService.set('billing_transactions', [newTrx, ...trxList]);
-
-      // 2. If it was a gift, generate voucher code and store in billing_gifts
-      if (orderMeta.isGift) {
-        const giftCode = `ATC-${(orderMeta.giftType || 'GFT').toUpperCase().replace(/[^A-Z0-9]/g, '')}-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
-        const newGift = {
-          id: `gift_${Date.now()}`,
-          orderId,
-          code: giftCode,
-          type: orderMeta.giftType || 'pollen',
-          title: orderMeta.itemName,
-          redeemed: false,
-          buyerName: orderMeta.userName,
-          buyerEmail: orderMeta.userEmail,
-          createdAt: new Date().toISOString(),
-        };
-        const giftsList = await communityService.get<any[]>('billing_gifts', []);
-        await communityService.set('billing_gifts', [newGift, ...giftsList]);
-
-        return {
-          success: true,
-          isGift: true,
-          code: giftCode,
-          gift: newGift,
-          message: 'Pembayaran hadiah Midtrans berhasil diverifikasi!',
-        };
-      }
-
-      // 3. If boost:
-      if (orderMeta.isBoost) {
-        return {
-          success: true,
-          message: `Berhasil menambahkan ${orderMeta.count} Colony Boost!`,
-        };
-      }
-
-      // 4. If subscription:
-      if (orderMeta.planKey) {
-        const sub = {
-          planId: orderMeta.planKey,
-          planName: `Anticeil ${orderMeta.planKey}`,
-          status: 'active',
-          boostSlots: orderMeta.planKey === 'enterprise' ? 10 : 2,
-          currentPeriodEnd: new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString(),
-          planEndedAt: null,
-          perks: ['Badge Eksklusif', 'Upload hingga 500MB', 'Resolusi Video HD'],
-        };
-        await communityService.set('user_subscription', sub);
-        return {
-          success: true,
-          message: 'Langganan berhasil diaktifkan melalui Midtrans!',
-        };
-      }
-
-      // 5. If shop item:
-      if (orderMeta.isShop && orderMeta.itemId) {
-        return {
-          success: true,
-          isShop: true,
-          itemId: orderMeta.itemId,
-          message: 'Item berhasil dibeli melalui Midtrans!',
-        };
-      }
     }
 
-    return {
-      success: true,
-      message: 'Pembayaran Midtrans berhasil!',
-    };
+    const body = (req.body as any) || {};
+    const { userId, userName, userEmail } = await resolveOrderCustomer(req);
+    const pricing = resolveOrderPricing(body);
+    const orderId = `ATC-${Date.now()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+    const origin = (req.headers['origin'] as string) || process.env.AP_FRONTEND_URL || 'https://anticeil.com';
+    const redirectUrl = body.redirectUrl || `${origin.replace(/\/+$/, '')}/?mayarOrder=${encodeURIComponent(orderId)}`;
+
+    try {
+      const paymentLink = await mayarService.createPaymentLink({
+        name: userName,
+        email: userEmail,
+        amount: pricing.grossAmount,
+        redirectUrl,
+        description: `${pricing.finalItemName} (${orderId})`,
+      });
+
+      const orderMeta = {
+        orderId,
+        paymentId: paymentLink.id,
+        userId,
+        userName,
+        userEmail,
+        grossAmount: pricing.grossAmount,
+        itemName: pricing.finalItemName,
+        isGift: pricing.isGift,
+        giftType: pricing.giftType,
+        isBoost: pricing.isBoost,
+        count: pricing.count,
+        colonyId: pricing.colonyId,
+        planKey: pricing.planKey,
+        cycle: pricing.cycle,
+        isShop: pricing.isShop,
+        itemId: pricing.itemId,
+        createdAt: new Date().toISOString(),
+      };
+
+      await communityService.set(`mayar_order_${orderId}`, orderMeta);
+      await communityService.set(`mayar_payment_${paymentLink.id}`, { orderId });
+
+      return {
+        configured: true,
+        paymentId: paymentLink.id,
+        paymentUrl: paymentLink.link,
+        orderId,
+      };
+    } catch (err: any) {
+      req.log.error({ err }, '[Mayar] Failed to create payment link');
+      return {
+        configured: true,
+        paymentUrl: '',
+        orderId,
+        error: err?.response?.data?.messages || err?.message || 'Mayar payment creation failed',
+      };
+    }
+  });
+
+  app.post('/billing/mayar-verify', {
+    config: { security: securityAccess.public() },
+  }, async (req) => {
+    const { orderId, paymentId } = (req.body as any) || {};
+    let resolvedOrderId = orderId as string | undefined;
+
+    if (!resolvedOrderId && paymentId) {
+      const mapping = await communityService.get<{ orderId?: string }>(`mayar_payment_${paymentId}`, {});
+      resolvedOrderId = mapping?.orderId;
+    }
+
+    if (!resolvedOrderId) {
+      return { success: false, message: 'orderId atau paymentId wajib diisi' };
+    }
+
+    const storageKey = `mayar_order_${resolvedOrderId}`;
+    const orderMeta = await communityService.get<any>(storageKey, null);
+    const resolvedPaymentId = paymentId || orderMeta?.paymentId;
+
+    if (orderMeta?.fulfilledAt) {
+      return orderMeta.fulfillResult || { success: true, message: 'Pembayaran Mayar sudah terverifikasi.' };
+    }
+
+    if (!resolvedPaymentId || !mayarService.isConfigured()) {
+      return { success: false, status: 'pending', message: 'Status pembayaran Mayar belum tersedia' };
+    }
+
+    try {
+      const statusInfo = await mayarService.getPaymentStatus(resolvedPaymentId);
+      if (!statusInfo.isPaid) {
+        return {
+          success: false,
+          status: statusInfo.status || 'pending',
+          message: 'Pembayaran Mayar belum selesai. Silakan selesaikan pembayaran terlebih dahulu.',
+        };
+      }
+
+      return fulfillOrder({
+        orderId: resolvedOrderId,
+        orderMeta,
+        storageKey,
+        isSuccess: true,
+        gatewayLabel: 'Mayar',
+      });
+    } catch (err: any) {
+      req.log.warn({ err, orderId: resolvedOrderId }, '[Mayar] Status check failed');
+      return {
+        success: false,
+        status: 'pending',
+        message: err?.message || 'Gagal memeriksa status pembayaran Mayar',
+      };
+    }
+  });
+
+  app.post('/billing/mayar-webhook', {
+    config: { security: securityAccess.public() },
+  }, async (req, reply) => {
+    if (!mayarService.verifyWebhookToken(req)) {
+      return reply.status(401).send({ ok: false, message: 'Invalid Mayar webhook token' });
+    }
+
+    const payload = (req.body as any) || {};
+    const event = String(payload?.event || '').toLowerCase();
+    const data = payload?.data || payload;
+    const status = String(data?.status || '').toLowerCase();
+    const isPaid =
+      event === 'payment.received' ||
+      status === 'paid' ||
+      status === 'settled' ||
+      status === 'success';
+
+    if (!isPaid) {
+      return { ok: true, ignored: true };
+    }
+
+    const paymentId = data?.productId || data?.paymentLinkId || data?.id;
+    let orderId: string | undefined;
+
+    if (paymentId) {
+      const mapping = await communityService.get<{ orderId?: string }>(`mayar_payment_${paymentId}`, {});
+      orderId = mapping?.orderId;
+    }
+
+    if (!orderId && typeof data?.productDescription === 'string') {
+      const match = data.productDescription.match(/ATC-\d+-[A-Z0-9]+/);
+      if (match) orderId = match[0];
+    }
+
+    if (!orderId) {
+      req.log.warn({ payload }, '[Mayar Webhook] Paid event received without matching orderId');
+      return { ok: true, matched: false };
+    }
+
+    const storageKey = `mayar_order_${orderId}`;
+    const orderMeta = await communityService.get<any>(storageKey, null);
+    await fulfillOrder({
+      orderId,
+      orderMeta,
+      storageKey,
+      isSuccess: true,
+      gatewayLabel: 'Mayar',
+    });
+
+    return { ok: true, matched: true, orderId };
   });
 
   // ── Media Storage Retention Policy & Daily Cleanup Trigger ──
