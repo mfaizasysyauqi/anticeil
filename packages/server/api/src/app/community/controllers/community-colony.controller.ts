@@ -824,7 +824,12 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
     const channels = await communityService.get<any[]>(key, []);
     await communityService.set(key, channels.filter((c) => c.id !== id));
 
-    // Cascade delete any assignments tied to this channel
+    // Cascade delete any messages, pins, threads, and assignments tied to this channel
+    try {
+      await communityService.delete(`colony_messages_${id}`);
+      await communityService.delete(`colony_channel_pins_${id}`);
+      await communityService.delete(`colony_threads_${id}`);
+    } catch {}
     try {
       const allAssignments = await communityService.get<any[]>('community_assignments', []);
       if (allAssignments && allAssignments.length > 0) {
@@ -1500,13 +1505,55 @@ export const communityColonyController: FastifyPluginAsyncZod = async (app) => {
     config: { security: securityAccess.public() },
   }, async (req) => {
     const { colonyId } = (req.params as any) || {};
-    return communityService.get(`colony_stats_${colonyId}`, {
+    const [members, channels, webhooks] = await Promise.all([
+      communityService.get<any[]>(`community_colony_members_${colonyId}`, []),
+      communityService.get<any[]>(`colony_channels_${colonyId}`, []),
+      communityService.get<any[]>(`colony_webhooks_${colonyId}`, []),
+    ]);
+
+    const channelMessagesList = await Promise.all(
+      (channels || []).map(async (ch) => {
+        const msgs = await communityService.get<any[]>(`colony_messages_${ch.id}`, []);
+        return { ch, msgs: Array.isArray(msgs) ? msgs : [] };
+      }),
+    );
+
+    let totalMessages = 0;
+    let botMessages = 0;
+    const activeSenderIds = new Set<string>();
+    const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
+    const channelActivity: Array<{ channelId: string; channelName: string; messageCount: number }> = [];
+
+    for (const { ch, msgs } of channelMessagesList) {
+      totalMessages += msgs.length;
+      for (const m of msgs) {
+        if (m?.senderRole === 'bot' || m?.webhookId || m?.isBot) {
+          botMessages += 1;
+        }
+        const ts = m?.createdAt ? new Date(m.createdAt).getTime() : 0;
+        if (m?.senderId && ts >= oneDayAgo) {
+          activeSenderIds.add(String(m.senderId));
+        }
+      }
+      channelActivity.push({
+        channelId: ch.id,
+        channelName: ch.name || ch.id,
+        messageCount: msgs.length,
+      });
+    }
+
+    channelActivity.sort((a, b) => b.messageCount - a.messageCount);
+
+    return {
       colonyId,
-      totalMembers: 42,
-      activeToday: 18,
-      totalMessages: 1250,
-      totalVoiceMinutes: 340,
-    });
+      totalMessages,
+      totalChannels: (channels || []).length,
+      totalMembers: (members || []).length,
+      totalBots: (webhooks || []).length,
+      botMessages,
+      activeToday: activeSenderIds.size,
+      channelActivity,
+    };
   });
 
   // ── Stage Channels State ──
