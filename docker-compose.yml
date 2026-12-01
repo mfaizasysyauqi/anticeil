@@ -69,7 +69,7 @@ services:
     ports:
       - '7880:7880'
       - '7881:7881'
-      - '50000-60000:50000-60000/udp'
+      - '50000-50200:50000-50200/udp'
     environment:
       - 'LIVEKIT_KEYS=${LIVEKIT_API_KEY:-devkey}: ${LIVEKIT_API_SECRET:-secret}'
     volumes:
