@@ -1054,6 +1054,20 @@ async function setupCommunityApi(app) {
         return filtered;
     };
 
+    const MAX_COLONY_CHANNELS = 500;
+    const MAX_COLONY_ROLES = 250;
+    const MAX_VOICE_USERS_MESH = 25;
+    const MAX_STAGE_LISTENERS_MESH = 100;
+
+    function clampChannelUserLimit(type, userLimit) {
+        if (typeof userLimit !== 'number' || !Number.isFinite(userLimit)) return undefined;
+        const normalized = Math.max(0, Math.floor(userLimit));
+        if (normalized === 0) return 0;
+        if (type === 'voice') return Math.min(normalized, MAX_VOICE_USERS_MESH);
+        if (type === 'stage') return Math.min(normalized, MAX_STAGE_LISTENERS_MESH);
+        return normalized;
+    }
+
     const createChannelHandler = async (req, reply) => {
         await ensureTables();
         const body = req.body || {};
@@ -1065,6 +1079,23 @@ async function setupCommunityApi(app) {
             return reply.status(400).send({ message: 'Channel name is required' });
         }
         const ds = await getDb();
+        let existingCount = memoryChannels.filter(c => (c.hubId === targetHubId || c.colonyId === targetHubId) && !c.isDirectMessage && !c.isGroupDm).length;
+        if (ds && dbReady) {
+            try {
+                const cntRows = await ds.query(
+                    'SELECT COUNT(*)::int AS cnt FROM anticeil_community_channels WHERE hub_id = $1 AND (is_direct_message = false OR is_direct_message IS NULL)',
+                    [targetHubId]
+                );
+                if (cntRows && cntRows[0]) existingCount = Math.max(existingCount, Number(cntRows[0].cnt || 0));
+            } catch (e) {}
+        }
+        if (existingCount >= MAX_COLONY_CHANNELS) {
+            return reply.status(400).send({
+                error: 'COLONY_CHANNEL_LIMIT_REACHED',
+                message: `Maksimal ${MAX_COLONY_CHANNELS} channel per Colony telah tercapai.`,
+            });
+        }
+        const clampedUserLimit = clampChannelUserLimit(type, body.userLimit);
         const platformId = await resolvePlatformId(req, ds);
         const cleanName = type === 'voice' 
             ? name.trim() 
@@ -1081,7 +1112,8 @@ async function setupCommunityApi(app) {
             categoryName: targetCategoryName,
             type,
             isPrivate: Boolean(isPrivate),
-            isDirectMessage: false
+            isDirectMessage: false,
+            ...(clampedUserLimit !== undefined ? { userLimit: clampedUserLimit } : {}),
         };
 
         if (ds && dbReady) {
@@ -4496,6 +4528,23 @@ async function setupCommunityApi(app) {
         const { name, color = '#6366f1', permissions = ['SEND_MESSAGES'] } = req.body || {};
         if (!name) return reply.status(400).send({ message: 'Nama peran wajib diisi' });
 
+        let existingRoleCount = (memoryRoles[hubId] || []).length;
+        if (ds && dbReady) {
+            try {
+                const cntRows = await ds.query(
+                    'SELECT COUNT(*)::int AS cnt FROM anticeil_community_roles WHERE hub_id = $1',
+                    [hubId]
+                );
+                if (cntRows && cntRows[0]) existingRoleCount = Math.max(existingRoleCount, Number(cntRows[0].cnt || 0));
+            } catch (e) {}
+        }
+        if (existingRoleCount >= MAX_COLONY_ROLES) {
+            return reply.status(400).send({
+                error: 'COLONY_ROLE_LIMIT_REACHED',
+                message: `Maksimal ${MAX_COLONY_ROLES} role per Colony telah tercapai.`,
+            });
+        }
+
         const id = `role_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         const newRole = { id, hubId, name, color, permissions };
         if (ds && dbReady) {
@@ -7698,6 +7747,43 @@ async function setupCommunityApi(app) {
         app.post(`${prefix}/channels`, createChannelHandler);
         app.put(`${prefix}/channels/:id`, updateChannelHandler);
         app.delete(`${prefix}/channels/:id`, deleteChannelHandler);
+        app.post(`${prefix}/channels/:channelId/livekit-token`, async (req, reply) => {
+            const url = (process.env.LIVEKIT_URL || '').trim();
+            const apiKey = (process.env.LIVEKIT_API_KEY || '').trim();
+            const apiSecret = (process.env.LIVEKIT_API_SECRET || '').trim();
+            if (!url || !apiKey || !apiSecret) {
+                return reply.send({ configured: false, url: '', token: '', roomName: '' });
+            }
+            const jwtLib = require('jsonwebtoken');
+            const { channelId } = req.params || {};
+            const body = req.body || {};
+            const reqUserId = getReqUserId(req);
+            const identity = String((reqUserId && reqUserId !== 'default-user' ? reqUserId : body.userId) || `guest_${Date.now()}`);
+            const userName = String(body.userName || 'Anticeil Member');
+            const isStageAudience = body.channelType === 'stage' && body.isSpeaker === false;
+            const roomName = `colony_${channelId}`;
+            const now = Math.floor(Date.now() / 1000);
+            const token = jwtLib.sign(
+                {
+                    iss: apiKey,
+                    sub: identity,
+                    nbf: now - 5,
+                    exp: now + 6 * 3600,
+                    name: userName,
+                    metadata: JSON.stringify({ userId: identity, userName, userAvatar: body.userAvatar }),
+                    video: {
+                        roomJoin: true,
+                        room: roomName,
+                        canPublish: !isStageAudience,
+                        canSubscribe: true,
+                        canPublishData: true,
+                    },
+                },
+                apiSecret,
+                { algorithm: 'HS256' }
+            );
+            return reply.send({ configured: true, url, token, roomName });
+        });
         app.get(`${prefix}/channels/:channelId/permissions`, getChannelPermissionsHandler);
         app.put(`${prefix}/channels/:channelId/permissions/:targetId`, updateChannelPermissionHandler);
         app.delete(`${prefix}/channels/:channelId/permissions/:targetId`, deleteChannelPermissionHandler);
@@ -8649,6 +8735,372 @@ async function setupCommunityApi(app) {
         });
     };
 
+    // ── Shared Order Resolver & Fulfillment (Midtrans & Mayar Production) ──
+    const resolveOrderPricingAndMeta = async (req, ds) => {
+        const currentUserId = (() => {
+            const resolved = getReqUserId(req);
+            return resolved && resolved !== 'default-user' ? resolved : (req.principal?.id || (req.user && req.user.id) || 'me');
+        })();
+        const body = req.body || {};
+        const { plan, isGift, giftType, type, count, isShop, itemId, itemName, price, amount, colonyId } = body;
+        const isGiftOrder = isGift === true || Boolean(giftType) || (typeof plan === 'string' && plan.startsWith('gift_'));
+        const isBoostOrder = body.isBoost === true || type === 'colony_boost' || plan === 'colony_boost';
+        const isShopOrder = Boolean(isShop || itemId);
+        let planId = 'nectar_boost';
+        let grossAmount = 85000;
+        let finalItemName = 'Anticeil Nectar VIP Monthly Subscription';
+
+        if (isGiftOrder) {
+            const giftKey = String(giftType || plan || '').toLowerCase();
+            if (giftKey === 'royal' || giftKey === 'royal_enterprise' || giftKey === 'gift_royal') {
+                planId = 'royal_enterprise';
+                grossAmount = 499000;
+                finalItemName = 'Hadiah Anticeil: Royal Enterprise (1 Bulan)';
+            } else if (giftKey === 'nectar_basic' || giftKey === 'pollen' || giftKey === 'pollen_1m' || giftKey === 'gift_pollen') {
+                planId = 'nectar_basic';
+                grossAmount = 29000;
+                finalItemName = 'Hadiah Anticeil: Pollen Tier (1 Bulan)';
+            } else if (giftKey === 'boost_1m' || giftKey === 'gift_boost') {
+                planId = 'boost_1m';
+                grossAmount = 65000;
+                finalItemName = 'Hadiah Anticeil: 2x Colony Boost (1 Bulan)';
+            } else if (giftKey === 'nectar_1y' || giftKey === 'gift_nectar_1y') {
+                planId = 'nectar_1y';
+                grossAmount = 850000;
+                finalItemName = 'Hadiah Anticeil: Nectar VIP (1 Tahun)';
+            } else {
+                planId = 'nectar_boost';
+                grossAmount = 85000;
+                finalItemName = 'Hadiah Anticeil: Nectar VIP (1 Bulan)';
+            }
+        } else if (isBoostOrder) {
+            const boostCount = Number(count) || 1;
+            const unitPrice = boostCount >= 5 ? 30000 : boostCount >= 3 ? 33000 : 35000;
+            planId = 'colony_boost';
+            grossAmount = unitPrice * boostCount;
+            finalItemName = `Anticeil: ${boostCount}x Colony Boost Slot`;
+        } else if (isShopOrder) {
+            planId = `shop_${itemId || 'item'}`;
+            grossAmount = Number(price || amount) || 65000;
+            finalItemName = itemName || `Item Shop #${itemId}`;
+        } else {
+            const planKey = String(plan || 'nectar_boost').toLowerCase();
+            const isRoyal = planKey === 'royal_enterprise' || planKey === 'royal';
+            const isPollen = planKey === 'nectar_basic' || planKey === 'pollen';
+            planId = isRoyal ? 'royal_enterprise' : isPollen ? 'nectar_basic' : 'nectar_boost';
+            grossAmount = isRoyal ? 499000 : isPollen ? 29000 : 85000;
+            finalItemName = isRoyal
+                ? 'Anticeil Royal Enterprise Monthly Subscription'
+                : isPollen
+                ? 'Anticeil Pollen Monthly Subscription'
+                : 'Anticeil Nectar VIP Monthly Subscription';
+        }
+
+        const orderId = isGiftOrder
+            ? `AC-GFT-${planId === 'royal_enterprise' ? 'ROY' : planId === 'nectar_basic' ? 'POL' : planId === 'boost_1m' ? 'BST' : planId === 'nectar_1y' ? 'YEA' : 'NEC'}-${Date.now()}`
+            : isBoostOrder
+            ? `AC-BST-${count || 1}-${Date.now()}`
+            : isShopOrder
+            ? `AC-SHP-${Date.now()}`
+            : `AC-SUB-${planId === 'royal_enterprise' ? 'ROY' : planId === 'nectar_basic' ? 'POL' : 'NEC'}-${Date.now()}`;
+
+        let userEmail = 'anticeil.user@gmail.com';
+        let userName = 'Anticeil User';
+        if (ds && currentUserId !== 'me') {
+            try {
+                const profile = await getDbUserProfile(ds, currentUserId);
+                if (profile) {
+                    if (profile.email) userEmail = profile.email;
+                    if (profile.name) userName = profile.name;
+                }
+            } catch (e) {}
+        }
+
+        return {
+            currentUserId,
+            userName,
+            userEmail,
+            orderId,
+            planId,
+            grossAmount,
+            itemName: finalItemName,
+            isGiftOrder,
+            isBoostOrder,
+            isShopOrder,
+            itemId,
+            count: Number(count) || 1,
+            colonyId,
+        };
+    };
+
+    const fulfillBillingOrder = async (ds, { orderId, planId, targetUserId, itemDesc, paymentType, isGift, isShop, itemId, isBoost, count }) => {
+        if (ds) {
+            try {
+                await ds.query(`
+                    UPDATE anticeil_billing_transactions
+                    SET status = 'settlement', payment_type = $2, updated_at = NOW()
+                    WHERE id = $1
+                `, [orderId, paymentType || 'mayar']);
+            } catch (e) {}
+        }
+
+        if (isGift) {
+            if (ds) {
+                try {
+                    const existingGifts = await ds.query('SELECT * FROM anticeil_gifts WHERE order_id = $1 LIMIT 1', [orderId]);
+                    if (existingGifts && existingGifts.length > 0) {
+                        const eg = existingGifts[0];
+                        return { success: true, status: 'settlement', isGift: true, code: eg.code, gift: eg, message: 'Hadiah berhasil diverifikasi!' };
+                    }
+                } catch (e) {}
+            }
+            const prefix = planId === 'nectar_basic' ? 'POLLEN' : planId === 'boost_1m' ? 'BOOST' : 'NECTAR';
+            const randPart1 = Math.random().toString(36).substring(2, 6).toUpperCase();
+            const randPart2 = Math.random().toString(36).substring(2, 6).toUpperCase();
+            const code = `${prefix}-${randPart1}-${randPart2}`;
+            const giftId = `gift-${Date.now()}-${randPart1}`;
+            const giftTitle = itemDesc || (planId === 'nectar_basic' ? 'Hadiah Pollen (1 Bulan)' : planId === 'boost_1m' ? 'Hadiah 2x Colony Boost' : planId === 'nectar_1y' ? 'Hadiah Nectar VIP (1 Tahun)' : 'Hadiah Nectar VIP (1 Bulan)');
+            if (ds) {
+                try {
+                    await ds.query(`
+                        INSERT INTO anticeil_gifts (id, sender_user_id, code, type, title, order_id, redeemed, created_at, updated_at)
+                        VALUES ($1, $2, $3, $4, $5, $6, FALSE, NOW(), NOW())
+                    `, [giftId, targetUserId, code, planId, giftTitle, orderId]);
+                } catch (e) {}
+            }
+            return {
+                success: true,
+                status: 'settlement',
+                isGift: true,
+                code,
+                gift: { id: giftId, code, type: planId, title: giftTitle, redeemed: false, createdAt: new Date().toISOString() },
+                message: 'Hadiah berhasil dibeli! Kode voucher telah siap dibagikan.',
+            };
+        }
+
+        if (isShop) {
+            return { success: true, status: 'settlement', isShop: true, itemId, message: 'Item berhasil dibeli!' };
+        }
+
+        if (isBoost || planId === 'colony_boost') {
+            return { success: true, status: 'settlement', message: `Berhasil menambahkan ${count || 1} Colony Boost!` };
+        }
+
+        const planName = planId === 'royal_enterprise' ? 'Royal Enterprise' : planId === 'nectar_boost' ? 'Nectar Tier' : 'Pollen Tier';
+        const boostSlots = planId === 'royal_enterprise' ? 10 : planId === 'nectar_boost' ? 2 : 0;
+        const renewDate = new Date();
+        renewDate.setMonth(renewDate.getMonth() + 1);
+        if (ds) {
+            try {
+                await ds.query(`
+                    INSERT INTO anticeil_user_subscriptions (user_id, plan_id, plan_name, status, boost_slots, renews_at, updated_at)
+                    VALUES ($1, $2, $3, 'active', $4, $5, NOW())
+                    ON CONFLICT (user_id) DO UPDATE SET
+                        plan_id = $2,
+                        plan_name = $3,
+                        status = 'active',
+                        boost_slots = $4,
+                        renews_at = $5,
+                        updated_at = NOW()
+                `, [targetUserId, planId, planName, boostSlots, renewDate.toISOString()]);
+            } catch (e) {}
+        }
+        return { success: true, status: 'settlement', plan: planId, message: 'Langganan berhasil diaktifkan!' };
+    };
+
+    const createMayarCheckoutHandler = async (req, reply) => {
+        const apiKey = (process.env.MAYAR_API_KEY || '').trim();
+        const baseUrl = (process.env.MAYAR_BASE_URL || 'https://api.mayar.id/hl/v1').replace(/\/+$/, '');
+        if (!apiKey) {
+            return reply.send({ configured: false, paymentUrl: '', orderId: '' });
+        }
+
+        const ds = await getDb();
+        const meta = await resolveOrderPricingAndMeta(req, ds);
+        const body = req.body || {};
+        const origin = (req.headers?.origin || process.env.AP_FRONTEND_URL || 'https://app.anticeil.com').replace(/\/+$/, '');
+        const redirectUrl = body.redirectUrl || `${origin}/?mayarOrder=${encodeURIComponent(meta.orderId)}`;
+        const expiredAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
+        try {
+            const res = await fetch(`${baseUrl}/payment/create`, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${apiKey}`,
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                    name: meta.userName,
+                    email: meta.userEmail,
+                    amount: Math.round(meta.grossAmount),
+                    mobile: '080000000000',
+                    redirectUrl,
+                    description: `${meta.itemName} (${meta.orderId})`,
+                    expiredAt,
+                }),
+            });
+            const json = await res.json();
+            const d = json?.data || json;
+            const paymentId = d?.id || d?.paymentLinkId;
+            const paymentUrl = d?.link || d?.paymentUrl;
+
+            if (!res.ok || !paymentId || !paymentUrl) {
+                return reply.send({
+                    configured: true,
+                    paymentUrl: '',
+                    orderId: meta.orderId,
+                    error: json?.messages || json?.message || 'Gagal membuat link pembayaran Mayar',
+                });
+            }
+
+            if (ds) {
+                try {
+                    await ds.query(`
+                        INSERT INTO anticeil_billing_transactions (id, user_id, plan_id, description, amount, currency, status, snap_token, payment_type)
+                        VALUES ($1, $2, $3, $4, $5, 'IDR', 'pending', $6, 'mayar')
+                        ON CONFLICT (id) DO UPDATE SET snap_token = $6, updated_at = NOW()
+                    `, [meta.orderId, meta.currentUserId, meta.planId, meta.itemName, meta.grossAmount, `mayar_${paymentId}`]);
+                } catch (e) {}
+            }
+            await kvSet(`mayar_order_${meta.orderId}`, { ...meta, paymentId: String(paymentId) });
+            await kvSet(`mayar_payment_${paymentId}`, { orderId: meta.orderId });
+
+            return reply.send({
+                configured: true,
+                paymentId: String(paymentId),
+                paymentUrl: String(paymentUrl),
+                orderId: meta.orderId,
+            });
+        } catch (err) {
+            return reply.send({
+                configured: true,
+                paymentUrl: '',
+                orderId: meta.orderId,
+                error: err?.message || 'Gagal menghubungi Mayar API',
+            });
+        }
+    };
+
+    const verifyMayarPaymentHandler = async (req, reply) => {
+        const apiKey = (process.env.MAYAR_API_KEY || '').trim();
+        const baseUrl = (process.env.MAYAR_BASE_URL || 'https://api.mayar.id/hl/v1').replace(/\/+$/, '');
+        const { orderId, paymentId } = req.body || {};
+        let resolvedOrderId = orderId;
+
+        if (!resolvedOrderId && paymentId) {
+            const map = await kvGet(`mayar_payment_${paymentId}`, null);
+            resolvedOrderId = map?.orderId;
+        }
+        if (!resolvedOrderId) {
+            return reply.status(400).send({ success: false, message: 'orderId atau paymentId wajib diisi' });
+        }
+
+        const ds = await getDb();
+        const cached = await kvGet(`mayar_order_${resolvedOrderId}`, null);
+        let resolvedPaymentId = paymentId || cached?.paymentId;
+        let planId = cached?.planId || 'nectar_boost';
+        let targetUserId = cached?.currentUserId || getReqUserId(req);
+        let itemDesc = cached?.itemName || '';
+
+        if (ds) {
+            try {
+                const txRows = await ds.query('SELECT user_id, plan_id, description, status, snap_token FROM anticeil_billing_transactions WHERE id = $1 LIMIT 1', [resolvedOrderId]);
+                if (txRows && txRows[0]) {
+                    if (!resolvedPaymentId && typeof txRows[0].snap_token === 'string' && txRows[0].snap_token.startsWith('mayar_')) {
+                        resolvedPaymentId = txRows[0].snap_token.replace(/^mayar_/, '');
+                    }
+                    if (txRows[0].user_id) targetUserId = txRows[0].user_id;
+                    if (txRows[0].plan_id) planId = txRows[0].plan_id;
+                    if (txRows[0].description) itemDesc = txRows[0].description;
+                    if (txRows[0].status === 'settlement') {
+                        return reply.send({ success: true, status: 'settlement', plan: planId, message: 'Pembayaran Mayar sudah terverifikasi!' });
+                    }
+                }
+            } catch (e) {}
+        }
+
+        if (!apiKey || !resolvedPaymentId) {
+            return reply.send({ success: false, status: 'pending', message: 'Pembayaran Mayar belum selesai' });
+        }
+
+        try {
+            const res = await fetch(`${baseUrl}/payment/${encodeURIComponent(resolvedPaymentId)}`, {
+                headers: { Authorization: `Bearer ${apiKey}` },
+            });
+            const json = await res.json();
+            const d = json?.data || json;
+            const status = String(d?.status || '').toLowerCase();
+            const isPaid = status === 'paid' || status === 'settled' || status === 'success';
+            if (!isPaid) {
+                return reply.send({ success: false, status: status || 'pending', message: 'Pembayaran Mayar belum selesai.' });
+            }
+
+            const result = await fulfillBillingOrder(ds, {
+                orderId: resolvedOrderId,
+                planId,
+                targetUserId,
+                itemDesc,
+                paymentType: 'mayar',
+                isGift: cached?.isGiftOrder || resolvedOrderId.includes('-GFT-'),
+                isShop: cached?.isShopOrder || resolvedOrderId.includes('-SHP-'),
+                itemId: cached?.itemId,
+                isBoost: cached?.isBoostOrder || resolvedOrderId.includes('-BST-'),
+                count: cached?.count || 1,
+            });
+            return reply.send(result);
+        } catch (err) {
+            return reply.send({ success: false, status: 'pending', message: err?.message || 'Gagal memverifikasi pembayaran Mayar' });
+        }
+    };
+
+    const handleMayarWebhookHandler = async (req, reply) => {
+        const expectedToken = (process.env.MAYAR_WEBHOOK_TOKEN || '').trim();
+        if (expectedToken) {
+            const incomingToken =
+                req.headers?.['x-callback-token'] ||
+                req.headers?.['x-mayar-token'] ||
+                (req.headers?.['authorization'] || '').replace(/^Bearer\s+/i, '');
+            if (incomingToken !== expectedToken) {
+                return reply.status(401).send({ ok: false, message: 'Invalid Mayar webhook token' });
+            }
+        }
+
+        const payload = req.body || {};
+        const event = String(payload?.event || '').toLowerCase();
+        const data = payload?.data || payload;
+        const status = String(data?.status || '').toLowerCase();
+        const isPaid = event === 'payment.received' || status === 'paid' || status === 'settled' || status === 'success';
+        if (!isPaid) return reply.send({ ok: true, ignored: true });
+
+        const paymentId = data?.productId || data?.paymentLinkId || data?.id;
+        let orderId;
+        if (paymentId) {
+            const map = await kvGet(`mayar_payment_${paymentId}`, null);
+            orderId = map?.orderId;
+        }
+        if (!orderId && typeof data?.productDescription === 'string') {
+            const m = data.productDescription.match(/AC-[A-Z0-9-]+|ATC-\d+-[A-Z0-9]+/);
+            if (m) orderId = m[0];
+        }
+        if (!orderId) return reply.send({ ok: true, matched: false });
+
+        const ds = await getDb();
+        const cached = await kvGet(`mayar_order_${orderId}`, null);
+        await fulfillBillingOrder(ds, {
+            orderId,
+            planId: cached?.planId || 'nectar_boost',
+            targetUserId: cached?.currentUserId || 'me',
+            itemDesc: cached?.itemName || '',
+            paymentType: 'mayar',
+            isGift: cached?.isGiftOrder || orderId.includes('-GFT-'),
+            isShop: cached?.isShopOrder || orderId.includes('-SHP-'),
+            itemId: cached?.itemId,
+            isBoost: cached?.isBoostOrder || orderId.includes('-BST-'),
+            count: cached?.count || 1,
+        });
+        return reply.send({ ok: true, matched: true, orderId });
+    };
+
     const createMidtransTokenHandler = async (req, reply) => {
         const ds = await getDb();
         const currentUserId = req.principal?.id || (req.user && req.user.id) || 'me';
@@ -9133,10 +9585,149 @@ async function setupCommunityApi(app) {
         app.post(`${bPrefix}/midtrans-verify`, verifyMidtransPaymentHandler);
         app.all(`${bPrefix}/midtrans-notification`, handleMidtransWebhookHandler);
         app.all(`${bPrefix}/midtrans-webhook`, handleMidtransWebhookHandler);
+        app.post(`${bPrefix}/mayar-checkout`, createMayarCheckoutHandler);
+        app.post(`${bPrefix}/mayar-verify`, verifyMayarPaymentHandler);
+        app.all(`${bPrefix}/mayar-webhook`, handleMayarWebhookHandler);
         app.get(`${bPrefix}/transactions`, getTransactionsHandler);
         app.get(`${bPrefix}/payment-methods`, getPaymentMethodsHandler);
         app.get(`${bPrefix}/gifts`, getGiftsHandler);
         app.post(`${bPrefix}/gifts/redeem`, redeemGiftHandler);
+    }
+
+    // --- REGISTER GITHUB OAUTH & MCP CONNECTOR ENDPOINTS ---
+    const cryptoLib = require('crypto');
+    const getGitHubCfg = () => {
+        const clientId = (process.env.GITHUB_CLIENT_ID || '').trim();
+        const clientSecret = (process.env.GITHUB_CLIENT_SECRET || '').trim();
+        const frontendUrl = (process.env.AP_FRONTEND_URL || 'https://app.anticeil.com').replace(/\/+$/, '');
+        const callbackUrl = (process.env.GITHUB_CALLBACK_URL || '').trim() || `${frontendUrl}/api/v1/connectors/github/callback`;
+        return { clientId, clientSecret, callbackUrl, isConfigured: Boolean(clientId && clientSecret) };
+    };
+    const connectorPrefixes = ['/v1/connectors/github', '/api/v1/connectors/github'];
+    for (const cPrefix of connectorPrefixes) {
+        app.get(`${cPrefix}/status`, async (req) => {
+            const cfg = getGitHubCfg();
+            const userId = req.query?.userId || getReqUserId(req);
+            const conn = await kvGet(`github_connector_${userId}`, null);
+            return {
+                configured: cfg.isConfigured,
+                connected: Boolean(conn?.accessToken),
+                login: conn?.login || null,
+                name: conn?.name || null,
+                avatarUrl: conn?.avatarUrl || null,
+            };
+        });
+        app.get(`${cPrefix}/authorize`, async (req, reply) => {
+            const cfg = getGitHubCfg();
+            if (!cfg.isConfigured) {
+                return reply.status(400).send({ error: 'GITHUB_OAUTH_NOT_CONFIGURED', message: 'GITHUB_CLIENT_ID / SECRET belum dikonfigurasi.' });
+            }
+            const userId = req.query?.userId || getReqUserId(req);
+            const state = cryptoLib.randomBytes(16).toString('hex');
+            await kvSet(`github_oauth_state_${state}`, { userId, createdAt: Date.now() });
+            const params = new URLSearchParams({
+                client_id: cfg.clientId,
+                redirect_uri: cfg.callbackUrl,
+                scope: 'repo read:user user:email',
+                state,
+            });
+            return reply.redirect(`https://github.com/login/oauth/authorize?${params.toString()}`);
+        });
+        app.get(`${cPrefix}/callback`, async (req, reply) => {
+            const { code, state, error } = req.query || {};
+            if (error) {
+                return reply.type('text/html').send(`<html><body><script>window.opener?.postMessage({type:'ANTICEIL_GITHUB_ERROR',error:${JSON.stringify(String(error))}},'*');window.close();</script><p>OAuth dibatalkan: ${String(error)}</p></body></html>`);
+            }
+            const stateData = state ? await kvGet(`github_oauth_state_${state}`, {}) : {};
+            const userId = stateData?.userId || 'default-user';
+            if (state) await kvSet(`github_oauth_state_${state}`, null);
+            const cfg = getGitHubCfg();
+            if (!code || !cfg.isConfigured) {
+                return reply.status(400).type('text/html').send('<html><body><p>Kode OAuth atau konfigurasi GitHub tidak valid.</p></body></html>');
+            }
+            try {
+                const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+                    method: 'POST',
+                    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ client_id: cfg.clientId, client_secret: cfg.clientSecret, code, redirect_uri: cfg.callbackUrl }),
+                });
+                const tokenJson = await tokenRes.json();
+                const accessToken = tokenJson?.access_token;
+                if (!accessToken) throw new Error(tokenJson?.error_description || 'Gagal memperoleh access token GitHub');
+                const userRes = await fetch('https://api.github.com/user', {
+                    headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/vnd.github+json' },
+                });
+                const ghUser = await userRes.json();
+                await kvSet(`github_connector_${userId}`, {
+                    accessToken,
+                    login: ghUser?.login,
+                    name: ghUser?.name || ghUser?.login,
+                    avatarUrl: ghUser?.avatar_url,
+                    connectedAt: new Date().toISOString(),
+                });
+                return reply.type('text/html').send(
+                    `<html><body style="font-family:sans-serif;background:#09090b;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h3>GitHub Terhubung (@${String(ghUser?.login || '')})</h3><p>Jendela ini akan tertutup otomatis...</p></div><script>try{window.opener&&window.opener.postMessage({type:'ANTICEIL_GITHUB_CONNECTED',login:${JSON.stringify(ghUser?.login || '')}},'*');}catch(e){}setTimeout(()=>window.close(),400);</script></body></html>`
+                );
+            } catch (err) {
+                return reply.status(500).type('text/html').send(`<html><body><p>Gagal menghubungkan GitHub: ${String(err?.message || 'Error')}</p></body></html>`);
+            }
+        });
+        app.delete(cPrefix, async (req) => {
+            const userId = req.query?.userId || getReqUserId(req);
+            await kvSet(`github_connector_${userId}`, null);
+            return { success: true };
+        });
+        app.post(`${cPrefix}/mcp`, async (req, reply) => {
+            const userId = req.body?.userId || getReqUserId(req);
+            const conn = await kvGet(`github_connector_${userId}`, null);
+            if (!conn?.accessToken) {
+                return reply.status(401).send({ error: 'GITHUB_NOT_CONNECTED', message: 'Akun GitHub belum terhubung.' });
+            }
+            const { action = 'list_repos', owner, repo, path = '', query, title, body } = req.body || {};
+            const headers = {
+                Authorization: `Bearer ${conn.accessToken}`,
+                Accept: 'application/vnd.github+json',
+                'X-GitHub-Api-Version': '2022-11-28',
+            };
+            try {
+                if (action === 'list_repos') {
+                    const r = await fetch('https://api.github.com/user/repos?sort=updated&per_page=15', { headers });
+                    const list = await r.json();
+                    return { success: true, action, data: (Array.isArray(list) ? list : []).map(it => ({ fullName: it.full_name, private: it.private, description: it.description, url: it.html_url, defaultBranch: it.default_branch })) };
+                }
+                if (action === 'search_code') {
+                    const q = owner && repo ? `${query || ''} repo:${owner}/${repo}` : String(query || '');
+                    const r = await fetch(`https://api.github.com/search/code?q=${encodeURIComponent(q)}&per_page=10`, { headers });
+                    const d = await r.json();
+                    return { success: true, action, data: (d?.items || []).map(i => ({ name: i.name, path: i.path, repo: i.repository?.full_name, url: i.html_url })) };
+                }
+                if (!owner || !repo) return reply.status(400).send({ error: 'MISSING_REPO', message: 'Parameter owner dan repo wajib diisi.' });
+                if (action === 'get_file_contents') {
+                    const r = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${path}`, { headers });
+                    const d = await r.json();
+                    const decoded = d?.content && d?.encoding === 'base64' ? Buffer.from(d.content, 'base64').toString('utf8') : undefined;
+                    return { success: true, action, data: { name: d?.name, path: d?.path, content: decoded ?? d } };
+                }
+                if (action === 'list_issues') {
+                    const r = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues?state=open&per_page=15`, { headers });
+                    const list = await r.json();
+                    return { success: true, action, data: (Array.isArray(list) ? list : []).map(i => ({ number: i.number, title: i.title, state: i.state, url: i.html_url })) };
+                }
+                if (action === 'create_issue') {
+                    const r = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ title: title || 'New Issue', body: body || '' }) });
+                    const d = await r.json();
+                    return { success: true, action, data: { number: d?.number, title: d?.title, url: d?.html_url } };
+                }
+                if (action === 'list_pull_requests') {
+                    const r = await fetch(`https://api.github.com/repos/${owner}/${repo}/pulls?state=open&per_page=15`, { headers });
+                    const list = await r.json();
+                    return { success: true, action, data: (Array.isArray(list) ? list : []).map(p => ({ number: p.number, title: p.title, state: p.state, url: p.html_url })) };
+                }
+                return reply.status(400).send({ error: 'UNKNOWN_ACTION', message: `Action MCP GitHub tidak dikenal: ${action}` });
+            } catch (err) {
+                return reply.status(500).send({ error: 'GITHUB_MCP_ERROR', message: err?.message || 'Gagal menjalankan tool GitHub' });
+            }
+        });
     }
 
     // --- AUTOMATIC BACKGROUND SCHEDULER FOR SCHEDULED MESSAGES ---
